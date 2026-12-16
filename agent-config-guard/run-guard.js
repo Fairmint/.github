@@ -59,7 +59,7 @@ export function writeStepSummary(markdown) {
  * @param {string} text
  */
 export function escapeMarkdownInline(text) {
-  let s = String(text).replace(/\r?\n/g, ' ');
+  let s = String(text).replace(/[\r\n\u2028\u2029]/g, ' ');
   s = s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   s = s.replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;');
   s = s.replace(/\\/g, '\\\\');
@@ -76,7 +76,7 @@ export function escapeMarkdownInline(text) {
  * @param {string} text
  */
 export function markdownPathCodeSpan(text) {
-  let inner = String(text).replace(/\r?\n/g, ' ');
+  let inner = String(text).replace(/[\r\n\u2028\u2029]/g, ' ');
   inner = inner.replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;');
   let maxRun = 0;
   for (const m of inner.matchAll(/`+/g)) {
