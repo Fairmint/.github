@@ -81,7 +81,7 @@ describe('evaluateOverride', () => {
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
       listIssueComments: async () => [],
       getPullRequest: async () => ({ head: { sha: HEAD_SHA } }),
-      getEarliestWorkflowRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
+      getEarliestPullRequestRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
       listTimelineEvents: async () => [],
     };
     const result = await evaluateOverride(deps, 'o', 'r', basePr, {
@@ -115,7 +115,7 @@ describe('runGuard integration with injected deps', () => {
       removeLabelFromIssue: async () => {},
       ensureLabelExists: async () => {},
       getPullRequest: async () => ({ head: { sha: 'headsha' } }),
-      getEarliestWorkflowRunCreatedAtForHead: async () => '2026-12-16T12:00:00Z',
+      getEarliestPullRequestRunCreatedAtForHead: async () => '2026-12-16T12:00:00Z',
       ...overrides,
     };
   }
@@ -225,7 +225,7 @@ describe('runGuard integration with injected deps', () => {
           created_at: '2026-01-01T00:00:00Z',
         },
       ],
-      getEarliestWorkflowRunCreatedAtForHead: async () => '2026-12-16T12:00:00Z',
+      getEarliestPullRequestRunCreatedAtForHead: async () => '2026-12-16T12:00:00Z',
     });
     baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({

@@ -113,7 +113,7 @@ describe('forged filename cannot inject approval via comment display', () => {
         getPullRequest: async () => ({
           head: { sha: head },
         }),
-        getEarliestWorkflowRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+        getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
       },
     });
     assert.equal(res.outcome, 'fail');
@@ -136,7 +136,7 @@ describe('foreign github-actions bot comment', () => {
         ],
         listTimelineEvents: async () => [],
         getPullRequest: async () => ({ head: { sha: HEAD } }),
-        getEarliestWorkflowRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+        getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
       },
       'o',
       'r',
@@ -167,7 +167,7 @@ describe('override timeline vs head first seen', () => {
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
       listTimelineEvents: async () => timeline,
       getPullRequest: async () => ({ head: { sha: HEAD } }),
-      getEarliestWorkflowRunCreatedAtForHead: async () => runsAt,
+      getEarliestPullRequestRunCreatedAtForHead: async () => runsAt,
       listIssueComments: async () => [],
     };
   }
@@ -269,7 +269,7 @@ describe('override timeline vs head first seen', () => {
             created_at: LABEL_AFTER,
           },
         ]),
-        getEarliestWorkflowRunCreatedAtForHead: async () => null,
+        getEarliestPullRequestRunCreatedAtForHead: async () => null,
       },
       'o',
       'r',
@@ -319,7 +319,7 @@ describe('synchronize label removal uses pull_request action', () => {
       },
       ensureLabelExists: async () => {},
       getPullRequest: async () => ({ head: { sha: HEAD } }),
-      getEarliestWorkflowRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+      getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
     };
     await runGuard({
       event: {

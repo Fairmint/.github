@@ -286,7 +286,13 @@ export function getPullRequestFromEvent(event) {
  *   removeLabelFromIssue: (owner: string, repo: string, issueNumber: number, label: string) => Promise<void>,
  *   ensureLabelExists: (owner: string, repo: string, name: string, color: string, description: string) => Promise<void>,
  *   getPullRequest: (owner: string, repo: string, pullNumber: number) => Promise<object>,
- *   getEarliestWorkflowRunCreatedAtForHead: (owner: string, repo: string, headSha: string) => Promise<string | null>,
+ *   getEarliestPullRequestRunCreatedAtForHead: (
+ *     owner: string,
+ *     repo: string,
+ *     headSha: string,
+ *     pullNumber: number,
+ *     workflowId?: string | number,
+ *   ) => Promise<string | null>,
  * }} GuardDeps
  */
 
@@ -297,6 +303,7 @@ export function getPullRequestFromEvent(event) {
  *   repository: { owner: { login: string }, name: string },
  *   inputs: { extraAllowlist: string, extraPaths: string, requireShaForAllowlisted: boolean },
  *   deps: GuardDeps,
+ *   workflowId?: string | number,
  * }} options
  */
 /**
@@ -312,7 +319,7 @@ export function isForkPullRequest(pr, repository) {
 }
 
 export async function runGuard(options) {
-  const { event, eventName, repository, inputs, deps } = options;
+  const { event, eventName, repository, inputs, deps, workflowId } = options;
   const pr = getPullRequestFromEvent(event);
   if (!pr) {
     writeStepSummary('### Agent config guard\n\nSkipped: not a `pull_request` event.');
@@ -365,13 +372,12 @@ export async function runGuard(options) {
     try {
       await deps.removeLabelFromIssue(owner, repo, prNumber, OVERRIDE_LABEL);
     } catch (err) {
-      if (!isPermissionError(err)) {
-        coreWarning(`Could not remove stale ${OVERRIDE_LABEL} label: ${err.message}`);
-      } else {
-        coreWarning(
-          `Fork PR or insufficient permissions; could not remove stale ${OVERRIDE_LABEL} label.`,
-        );
-      }
+      const msg = isPermissionError(err)
+        ? `Could not remove stale ${OVERRIDE_LABEL} label on synchronize (insufficient permissions).`
+        : `Could not remove stale ${OVERRIDE_LABEL} label on synchronize: ${err.message}`;
+      coreError(msg);
+      writeStepSummary(`### Agent config guard\n\n${msg}`);
+      return { outcome: 'failed', findings, error: msg };
     }
   }
 
@@ -392,6 +398,7 @@ export async function runGuard(options) {
       eventLabelName: event.label?.name,
       senderLogin: event.sender?.login,
       repository,
+      workflowId,
     });
   }
 
@@ -525,6 +532,32 @@ export function findLatestOverrideLabelEvent(events) {
 }
 
 /**
+ * @param {object[]} events
+ * @returns {string | null}
+ */
+export function findLatestHeadRefForcePushedCreatedAt(events) {
+  /** @type {string | null} */
+  let latest = null;
+  for (const ev of events) {
+    if (ev.event === 'head_ref_force_pushed' && typeof ev.created_at === 'string') {
+      if (!latest || ev.created_at > latest) latest = ev.created_at;
+    }
+  }
+  return latest;
+}
+
+/**
+ * @param {string} earliestRunCreatedAt
+ * @param {string | null | undefined} forcePushedCreatedAt
+ */
+export function computeHeadActivityFloor(earliestRunCreatedAt, forcePushedCreatedAt) {
+  if (!forcePushedCreatedAt) return earliestRunCreatedAt;
+  return earliestRunCreatedAt > forcePushedCreatedAt
+    ? earliestRunCreatedAt
+    : forcePushedCreatedAt;
+}
+
+/**
  * @param {GuardDeps} deps
  * @param {string} owner
  * @param {string} repo
@@ -537,6 +570,7 @@ export function findLatestOverrideLabelEvent(events) {
  *   eventLabelName?: string,
  *   senderLogin?: string,
  *   repository?: { owner: { login: string }, name: string, full_name?: string },
+ *   workflowId?: string | number,
  * }} [options]
  */
 export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
@@ -599,14 +633,25 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
   const actorCheck = await validateOverrideActor(deps, owner, repo, pr, labelActor);
   if (!actorCheck.valid) return { valid: false, reason: actorCheck.reason ?? 'invalid' };
 
-  let headFirstSeen;
+  let earliestRun;
   try {
-    headFirstSeen = await deps.getEarliestWorkflowRunCreatedAtForHead(owner, repo, headSha);
+    earliestRun = await deps.getEarliestPullRequestRunCreatedAtForHead(
+      owner,
+      repo,
+      headSha,
+      pr.number,
+      options.workflowId,
+    );
   } catch (err) {
     coreWarning(`Could not list workflow runs for head SHA: ${err.message}`);
     return { valid: false, reason: 'runs' };
   }
-  if (!headFirstSeen) return { valid: false, reason: 'runs' };
+  if (!earliestRun) return { valid: false, reason: 'runs' };
+
+  const headFirstSeen = computeHeadActivityFloor(
+    earliestRun,
+    findLatestHeadRefForcePushedCreatedAt(events),
+  );
 
   if (!isIsoAfter(labelAt, headFirstSeen)) {
     return { valid: false, reason: 'stale' };

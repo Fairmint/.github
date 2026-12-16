@@ -137,7 +137,7 @@ describe('H4 truncated PR file list fails closed', () => {
         removeLabelFromIssue: async () => {},
         ensureLabelExists: async () => {},
         getPullRequest: async () => ({ head: { sha: 'h' } }),
-        getEarliestWorkflowRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
+        getEarliestPullRequestRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
       },
     });
     assert.equal(result.outcome, 'failed');

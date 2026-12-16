@@ -1,0 +1,240 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { workflowRunMatchesPullRequest } from '../github-api.js';
+import { flagUsesFromWorkflowFile } from '../match.js';
+import {
+  OVERRIDE_LABEL,
+  computeHeadActivityFloor,
+  evaluateOverride,
+  findLatestHeadRefForcePushedCreatedAt,
+  runGuard,
+} from '../run-guard.js';
+import { buildAllowlistedOwners } from '../run-guard.js';
+
+const owners = buildAllowlistedOwners([]);
+const wfOpts = { allowlistedOwners: owners, requireShaForAllowlisted: false };
+
+const HEAD = 'a'.repeat(40);
+const EARLY_RUN = '2026-12-16T10:00:00Z';
+const HEAD_PUSH_SEEN = '2026-12-16T18:00:00Z';
+const LABEL_AFTER = '2026-12-16T19:00:00Z';
+const FORCE_PUSH = '2026-12-16T20:00:00Z';
+
+function wfFile(headYaml, baseYaml = '') {
+  return flagUsesFromWorkflowFile(
+    { filename: '.github/workflows/x.yml', status: 'modified' },
+    { ...wfOpts, headContent: headYaml, baseContent: baseYaml },
+  );
+}
+
+describe('job id run is scanned (round5 G1)', () => {
+  it('flags uses in a job named run with steps', () => {
+    const head = `jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: evil/act@v1`;
+    const base = head.replace('evil/act@v1', 'actions/checkout@v4');
+    const f = wfFile(head, base);
+    assert.ok(f.some((x) => x.value === 'evil/act@v1'));
+  });
+
+  it('flags reusable workflow call in a job named run', () => {
+    const head = `jobs:
+  run:
+    uses: evil/org/.github/workflows/x.yml@main`;
+    const f = wfFile(head, '');
+    assert.ok(
+      f.some((x) => x.value === 'evil/org/.github/workflows/x.yml@main'),
+    );
+  });
+
+  it('does not treat bare step run: with nested keys as a script block skip', () => {
+    const head = `jobs:
+  build:
+    steps:
+      - run:
+          shell: bash
+        uses: evil/act@v1`;
+    const base = head.replace('evil/act@v1', 'actions/x@v4');
+    const f = wfFile(head, base);
+    assert.ok(f.some((x) => x.value === 'evil/act@v1'));
+  });
+
+  it('still skips run: | block bodies in steps', () => {
+    const head = `jobs:
+  build:
+    steps:
+      - run: |
+          uses: not-a-yaml-key
+      - uses: evil/act@v1`;
+    const base = head.replace('evil/act@v1', 'actions/x@v4');
+    const f = wfFile(head, base);
+    assert.ok(f.some((x) => x.value === 'evil/act@v1'));
+    assert.equal(f.some((x) => x.value === 'not-a-yaml-key'), false);
+  });
+});
+
+describe('workflowRunMatchesPullRequest', () => {
+  const runShape = {
+    event: 'pull_request',
+    head_sha: HEAD,
+    pull_requests: [{ number: 7 }],
+  };
+
+  it('accepts matching pull_request run for this PR', () => {
+    assert.equal(workflowRunMatchesPullRequest(runShape, 7, HEAD), true);
+  });
+
+  it('rejects push and other events', () => {
+    assert.equal(workflowRunMatchesPullRequest({ ...runShape, event: 'push' }, 7, HEAD), false);
+  });
+
+  it('rejects runs tied to a different PR number', () => {
+    assert.equal(workflowRunMatchesPullRequest(runShape, 8, HEAD), false);
+  });
+
+  it('rejects when pull_requests is missing', () => {
+    assert.equal(
+      workflowRunMatchesPullRequest({ event: 'pull_request', head_sha: HEAD }, 7, HEAD),
+      false,
+    );
+  });
+});
+
+describe('override head activity floor (round5 G2)', () => {
+  const repo = { owner: { login: 'o' }, name: 'r', full_name: 'o/r' };
+  const pr = {
+    number: 1,
+    user: { login: 'author' },
+    head: { sha: HEAD, repo: { full_name: 'o/r' } },
+  };
+
+  function deps(timeline, runsAt = HEAD_PUSH_SEEN) {
+    return {
+      listPullCommits: async () => [],
+      getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
+      listTimelineEvents: async () => timeline,
+      getPullRequest: async () => ({ head: { sha: HEAD } }),
+      getEarliestPullRequestRunCreatedAtForHead: async () => runsAt,
+      listIssueComments: async () => [],
+    };
+  }
+
+  it('computeHeadActivityFloor uses later of run and force-push', () => {
+    assert.equal(
+      computeHeadActivityFloor(EARLY_RUN, FORCE_PUSH),
+      FORCE_PUSH,
+    );
+    assert.equal(
+      computeHeadActivityFloor(HEAD_PUSH_SEEN, '2026-12-16T12:00:00Z'),
+      HEAD_PUSH_SEEN,
+    );
+  });
+
+  it('findLatestHeadRefForcePushedCreatedAt picks newest force-push', () => {
+    const at = findLatestHeadRefForcePushedCreatedAt([
+      { event: 'head_ref_force_pushed', created_at: '2026-01-01T00:00:00Z' },
+      { event: 'head_ref_force_pushed', created_at: FORCE_PUSH },
+    ]);
+    assert.equal(at, FORCE_PUSH);
+  });
+
+  it('force-back: early PR run plus label invalidated by later head_ref_force_pushed', async () => {
+    const result = await evaluateOverride(
+      deps(
+        [
+          {
+            event: 'labeled',
+            label: { name: OVERRIDE_LABEL },
+            actor: { login: 'maint' },
+            created_at: LABEL_AFTER,
+          },
+          { event: 'head_ref_force_pushed', created_at: FORCE_PUSH },
+        ],
+        EARLY_RUN,
+      ),
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'reopened',
+        repository: repo,
+      },
+    );
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'stale');
+  });
+
+  it('pre-seeding: no pull_request run for this PR fails closed', async () => {
+    const result = await evaluateOverride(
+      deps(
+        [
+          {
+            event: 'labeled',
+            label: { name: OVERRIDE_LABEL },
+            actor: { login: 'maint' },
+            created_at: LABEL_AFTER,
+          },
+        ],
+        null,
+      ),
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'synchronize',
+        repository: repo,
+      },
+    );
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'runs');
+  });
+});
+
+describe('synchronize label removal hard fail', () => {
+  it('fails when override label cannot be removed on synchronize', async () => {
+    const result = await runGuard({
+      event: {
+        action: 'synchronize',
+        pull_request: {
+          number: 1,
+          user: { login: 'a' },
+          head: { sha: HEAD, repo: { full_name: 'o/r' } },
+          base: { sha: 'b' },
+          changed_files: 0,
+        },
+      },
+      eventName: 'pull_request',
+      repository: { owner: { login: 'o' }, name: 'r', full_name: 'o/r' },
+      inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
+      deps: {
+        listPullFiles: async () => [],
+        listPullCommits: async () => [],
+        getBlobSize: async () => null,
+        getFileContent: async () => null,
+        listTimelineEvents: async () => [],
+        getCollaboratorPermission: async () => ({ role_name: 'admin' }),
+        listIssueComments: async () => [],
+        createIssueComment: async () => {},
+        updateIssueComment: async () => {},
+        listLabelsOnIssue: async () => [],
+        addLabelsToIssue: async () => {},
+        removeLabelFromIssue: async () => {
+          throw new Error('label api down');
+        },
+        ensureLabelExists: async () => {},
+        getPullRequest: async () => ({ head: { sha: HEAD } }),
+        getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+      },
+    });
+    assert.equal(result.outcome, 'failed');
+    assert.match(result.error ?? '', /remove stale/);
+  });
+});

@@ -44,8 +44,8 @@ async function main() {
     listPullFiles: client.listPullFiles.bind(client),
     listPullCommits: client.listPullCommits.bind(client),
     getPullRequest: client.getPullRequest.bind(client),
-    getEarliestWorkflowRunCreatedAtForHead:
-      client.getEarliestWorkflowRunCreatedAtForHead.bind(client),
+    getEarliestPullRequestRunCreatedAtForHead:
+      client.getEarliestPullRequestRunCreatedAtForHead.bind(client),
     getBlobSize: client.getBlobSize.bind(client),
     getFileContent: client.getFileContent.bind(client),
     listTimelineEvents: client.listTimelineEvents.bind(client),
@@ -63,6 +63,7 @@ async function main() {
     event,
     eventName,
     repository,
+    workflowId: process.env.GITHUB_WORKFLOW_ID,
     inputs: {
       extraAllowlist: readInput('extra-allowlist', ''),
       extraPaths: readInput('extra-paths', ''),

@@ -15,10 +15,9 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 permissions:
   contents: read
+  actions: read
   pull-requests: write
   issues: write
-concurrency:
-  group: agent-config-guard-${{ github.event.pull_request.number }}
 jobs:
   guard:
     name: agent-config-guard
@@ -29,8 +28,6 @@ jobs:
 ```
 
 Pin the action to a **full commit SHA** after merge and `v1` tag.
-
-Use a **concurrency group per PR** but do **not** set `cancel-in-progress: true`. A cancelled `synchronize` run may skip best-effort label cleanup; override validity is tied to the **head SHA** recorded in the bot comment (see below), not label removal alone.
 
 ## Inputs
 
@@ -64,7 +61,7 @@ Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insens
 - **`docker://` references are never allowlisted** (digest-pinned or not); use GitHub Actions from approved owners instead
 - Non-allowlisted GitHub Action owners are flagged even when SHA-pinned
 - Allowlisted owners may use tags unless `require-sha-for-allowlisted` is set
-- Parser tolerates spacing/quotes around `uses`, values on the following line, quoted `"uses"` keys, and inline flow mappings (`- { uses: owner/action@v1 }`); it skips `run: |` / `run: >` block bodies so script text is not scanned as YAML keys
+- Parser tolerates spacing/quotes around `uses`, values on the following line, quoted `"uses"` keys, and inline flow mappings (`- { uses: owner/action@v1 }`); it skips **step** `run: |` / `run: >` block bodies so script text is not scanned as YAML keys (a job id named `run` is still scanned)
 
 Renames match **old or new** paths; **deletions** still flag guarded paths.
 
@@ -86,13 +83,18 @@ Label: `agent-config-reviewed`. The sticky PR comment is **display only**; overr
 
 **On `pull_request` / `labeled`:** override is valid in that run when `sender` is eligible (not the PR author or a PR committer; `admin` or `maintain`), and a re-fetched pull request still has the same `head.sha` as the event.
 
-**On all other events** (for example `synchronize`, `reopened`): override is valid only when the label is present, the **latest** timeline `labeled` event for that label is from an eligible actor, and that event’s `created_at` is **after** the earliest GitHub Actions workflow run `created_at` for the current `head.sha` (`GET /repos/{owner}/{repo}/actions/runs?head_sha=…`). Missing timeline, runs, or permissions data → **fail closed**.
+**On all other events** (for example `synchronize`, `reopened`): override is valid only when the label is present, the **latest** timeline `labeled` event for that label is from an eligible actor, and that event’s `created_at` is **strictly after** “head activity” for the current `head.sha`:
 
-On `synchronize`, the action still **tries** to remove `agent-config-reviewed` for clarity.
+- Earliest GitHub Actions `pull_request` workflow run for **this PR number** and head SHA (optionally limited to this workflow via `GITHUB_WORKFLOW_ID`).
+- Compared against the **later** of that run’s `created_at` and the latest timeline `head_ref_force_pushed` `created_at` for the PR.
+
+Missing timeline, PR-scoped runs, or permissions data → **fail closed**.
+
+On `synchronize`, the action **removes** `agent-config-reviewed`; if removal fails (including fork read-only tokens), the **job fails** so a stale label cannot linger when cleanup was skipped.
 
 ### Fork PRs
 
-Pull requests whose **head branch lives on a fork** (`pull_request.head.repo.full_name` ≠ `github.repository`) **cannot be overridden** by this action (fail closed). Use a branch on the base repo instead. `GITHUB_TOKEN` on fork-originated workflows is also read-only for comment/label writes; those steps **warn** on 403.
+Pull requests whose **head branch lives on a fork** (`pull_request.head.repo.full_name` ≠ `github.repository`) **cannot be overridden** by this action (fail closed). Use a branch on the base repo instead. `GITHUB_TOKEN` on fork-originated workflows is also read-only for comment/label writes; synchronize label removal **fails the job** on 403.
 
 ## Permissions
 

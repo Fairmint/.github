@@ -172,17 +172,11 @@ export function parseUsesValue(raw) {
 }
 
 /**
- * @param {string} trimmedLine line without leading list marker
- * @returns {{ value: string | null, blockScalar: boolean } | null}
- */
-/**
+ * Step `run:` block scalars only (`- run: |` / `- run: >`). Job IDs named `run` are not skipped.
  * @param {string} trimmedLine
  */
-function isRunBlockScalarStart(trimmedLine) {
-  return (
-    /^(?:-\s*)?run\s*:\s*(\||>)[-+]?\s*(?:#.*)?$/i.test(trimmedLine) ||
-    /^(?:-\s*)?run\s*:\s*$/i.test(trimmedLine)
-  );
+function isRunStepBlockScalarStart(trimmedLine) {
+  return /^-\s+run\s*:\s*(\||>)[-+0-9]*\s*(?:#.*)?$/i.test(trimmedLine);
 }
 
 /**
@@ -270,7 +264,7 @@ export function scanUsesInWorkflowContent(content) {
       else continue;
     }
 
-    if (isRunBlockScalarStart(trimmed)) {
+    if (isRunStepBlockScalarStart(trimmed)) {
       runBlock = { indent: runKeyColumn(raw) };
       continue;
     }
@@ -374,8 +368,8 @@ export function scanUsesInWorkflowPatch(patch) {
         else continue;
       }
 
-      if (isRunBlockScalarStart(trimmed)) {
-        runBlock = { indent: lineIndent(body) };
+      if (isRunStepBlockScalarStart(trimmed)) {
+        runBlock = { indent: runKeyColumn(body) };
         continue;
       }
 
