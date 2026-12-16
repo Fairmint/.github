@@ -83,7 +83,14 @@ describe('evaluateOverride', () => {
       listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
       getPullRequest: async () => ({ head: { sha: HEAD_SHA } }),
       getEarliestPullRequestRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
-      listTimelineEvents: async () => [],
+      listTimelineEvents: async () => [
+        {
+          event: 'labeled',
+          label: { name: OVERRIDE_LABEL },
+          actor: { login: 'maint' },
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ],
     };
     const result = await evaluateOverride(deps, 'o', 'r', basePr, {
       hasOverrideLabel: true,
@@ -188,6 +195,14 @@ describe('runGuard integration with injected deps', () => {
       updateIssueComment: async (_o, _r, _id, body) => {
         stored = body;
       },
+      listTimelineEvents: async () => [
+        {
+          event: 'labeled',
+          label: { name: OVERRIDE_LABEL },
+          actor: { login: 'maintainer' },
+          created_at: '2026-12-16T12:00:00Z',
+        },
+      ],
     });
     baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({

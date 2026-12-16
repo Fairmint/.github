@@ -46,7 +46,8 @@ function simpleGlobMatch(pattern, filename) {
     return pathLower === dir || pathLower.startsWith(`${dir}/`);
   }
   if (patternNorm.endsWith('**')) {
-    return normalized.startsWith(patternNorm.slice(0, -2));
+    const prefixLower = patternNorm.slice(0, -2).toLowerCase();
+    return normalized.toLowerCase().startsWith(prefixLower);
   }
   if (patternNorm.includes('*')) {
     const escaped = patternNorm

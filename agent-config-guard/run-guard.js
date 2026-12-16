@@ -77,7 +77,6 @@ export function escapeMarkdownInline(text) {
  */
 export function markdownPathCodeSpan(text) {
   let inner = String(text).replace(/\r?\n/g, ' ');
-  inner = inner.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   inner = inner.replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;');
   let maxRun = 0;
   for (const m of inner.matchAll(/`+/g)) {
@@ -165,13 +164,17 @@ export async function collectFindings(files, ctx) {
       requireShaForAllowlisted: ctx.requireShaForAllowlisted,
     };
 
-    const basePath =
-      file.status === 'renamed' && file.previous_filename
-        ? file.previous_filename
-        : file.filename;
+    const usePreviousFilenameAsBase =
+      file.status === 'renamed' &&
+      file.previous_filename != null &&
+      isWorkflowOrCompositeActionFile(file.previous_filename);
 
     const [baseContent, headContent] = await Promise.all([
-      ctx.getFileContent(basePath, 'base'),
+      usePreviousFilenameAsBase
+        ? ctx.getFileContent(file.previous_filename, 'base')
+        : file.status === 'renamed' && file.previous_filename
+          ? Promise.resolve('')
+          : ctx.getFileContent(file.filename, 'base'),
       ctx.getFileContent(file.filename, 'head'),
     ]);
     const useFindings = flagUsesFromWorkflowFile(file, {
@@ -348,15 +351,12 @@ export function formatFindingsForComment(findings) {
 
   for (let count = findings.length; count >= 0; count -= 1) {
     const omitted = findings.length - count;
-    let body = buildFindingsCommentBody(findings.slice(0, count), {
+    const body = buildFindingsCommentBody(findings.slice(0, count), {
       truncatedCount: omitted > 0 ? omitted : 0,
     });
-    body = truncateIssueCommentBody(body);
     if (body.length <= GITHUB_ISSUE_COMMENT_MAX_CHARS) return body;
   }
-  return truncateIssueCommentBody(
-    buildFindingsCommentBody([], { truncatedCount: findings.length }),
-  );
+  return buildFindingsCommentBody([], { truncatedCount: findings.length });
 }
 
 /**
@@ -795,6 +795,21 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
       options.senderLogin,
     );
     if (!actorCheck.valid) return { valid: false, reason: actorCheck.reason ?? 'invalid' };
+
+    let labelTimelineEvents;
+    try {
+      labelTimelineEvents = await deps.listTimelineEvents(owner, repo, pr.number);
+    } catch (err) {
+      coreWarning(`Could not read issue timeline for override: ${err.message}`);
+      return { valid: false, reason: 'timeline' };
+    }
+    const latestLabelOnLabeledPath = findLatestOverrideLabelEvent(labelTimelineEvents);
+    if (
+      !latestLabelOnLabeledPath ||
+      latestLabelOnLabeledPath.actor?.login !== options.senderLogin
+    ) {
+      return { valid: false, reason: 'label_sender_mismatch' };
+    }
 
     return {
       valid: true,

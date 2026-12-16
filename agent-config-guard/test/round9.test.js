@@ -159,6 +159,7 @@ describe('labeled override fast path (FNTnn)', () => {
         listLabelsOnIssue: async () => [],
         getPullRequest: async () => ({ head: { sha: HEAD } }),
         listIssueComments: async () => [],
+        listTimelineEvents: async () => [],
       },
       'o',
       'r',
@@ -187,6 +188,7 @@ describe('labeled override fast path (FNTnn)', () => {
         listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
         getPullRequest: async () => ({ head: { sha: 'f'.repeat(40) } }),
         listIssueComments: async () => [],
+        listTimelineEvents: async () => [],
       },
       'o',
       'r',
@@ -279,6 +281,7 @@ describe('comment length limit (FLxxi)', () => {
     const body = formatFindingsForComment(findings);
     assert.ok(body.length <= GITHUB_ISSUE_COMMENT_MAX_CHARS);
     assert.match(body, /job summary/i);
-    assert.match(body, /truncat/i);
+    assert.match(body, /more flagged item/i);
+    assert.match(body, /Override:/);
   });
 });

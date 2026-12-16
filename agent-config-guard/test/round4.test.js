@@ -176,15 +176,28 @@ describe('override timeline vs head first seen', () => {
   }
 
   it('push then label is valid when label event fires', async () => {
-    const result = await evaluateOverride(deps([]), 'o', 'r', pr, {
-      hasOverrideLabel: true,
-      headSha: HEAD,
-      eventName: 'pull_request',
-      eventAction: 'labeled',
-      eventLabelName: OVERRIDE_LABEL,
-      senderLogin: 'maint',
-      repository: repo,
-    });
+    const result = await evaluateOverride(
+      deps([
+        {
+          event: 'labeled',
+          label: { name: OVERRIDE_LABEL },
+          actor: { login: 'maint' },
+          created_at: LABEL_AFTER,
+        },
+      ]),
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'labeled',
+        eventLabelName: OVERRIDE_LABEL,
+        senderLogin: 'maint',
+        repository: repo,
+      },
+    );
     assert.equal(result.valid, true);
   });
 

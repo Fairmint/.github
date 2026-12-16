@@ -55,14 +55,16 @@ Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insens
 - Any `action.yml` / `action.yaml` at **any depth** (local composite actions outside `.github/actions/`)
 - Any **added/modified/renamed/copied/changed** `setup.js` elsewhere **larger than 500 KB** (blob metadata)
 - Workflow supply chain: for each changed workflow/composite file, the action loads **full base and head** contents at their commit SHAs (never PR patches), diffs `uses:` references, and flags new or changed non-allowlisted values — missing/unreadable head content or unparsable YAML **flags the file** (fail closed)
+- Renames: the **previous path** is used as the workflow base **only** when that path is itself a workflow or composite action manifest; renaming an inert file into `.github/workflows/` does not inherit its old `uses:` as trusted base content
 
 `uses:` rules (summary):
 
+- **Base trust (v1):** `uses:` values already present anywhere in the **base** file are treated as trusted for diff purposes (set-based comparison). A reference that already existed in base is not re-flagged at another line in the same file. This accepts that v1 does not track per-line provenance; reviewers should treat newly introduced workflow paths as higher risk.
 - Ignore local `./…` references
 - **`docker://` references are never allowlisted** (digest-pinned or not); use GitHub Actions from approved owners instead
 - Non-allowlisted GitHub Action owners are flagged even when SHA-pinned
 - Allowlisted owners may use tags unless `require-sha-for-allowlisted` is set
-- Parser tolerates spacing/quotes around `uses`, values on the following line, plain quoted `"uses"` / `'uses'` keys, and inline flow mappings (`- { uses: owner/action@v1 }`); non-plain or backslash-escaped `uses` keys **fail closed**. It skips **step** `run: |` / `run: >` block bodies (including after `- name:`) so script text is not scanned as YAML keys (a job id named `run` is still scanned)
+- `uses:` scanning uses a **vendored YAML 1.2 parser** (`scanUsesStrict`): plain `uses` keys only, single-line string values, no aliases/anchors/tags/merge keys; non-plain or backslash-escaped `uses` keys **fail closed**
 - Changed workflows: local `uses: ./path` references are resolved from the **repository root**. They flag when that action’s `action.yml`/`action.yaml` changed in the PR, or **fail closed** when the manifest cannot be resolved at head. Paths ending in `.yml`/`.yaml` are treated as reusable workflow calls, not composite actions.
 
 Renames match **old or new** paths; **deletions** still flag guarded paths.
@@ -83,7 +85,7 @@ On each `pull_request` event:
 
 Label: `agent-config-reviewed`. The sticky PR comment is **display only**; override decisions never read comment text.
 
-**On `pull_request` / `labeled`:** override is valid in that run when `sender` is eligible (not the PR author or a PR committer; `admin` or `maintain`), and a re-fetched pull request still has the same `head.sha` as the event. Self-approval checks require every listed PR commit to have linked `author.login` and `committer.login` values (no git name/email fallback); `web-flow` is the only special-cased committer. If the commits API returns fewer commits than `pull_request.commits`, override is invalid.
+**On `pull_request` / `labeled`:** override is valid in that run when `sender` is eligible (not the PR author or a PR committer; `admin` or `maintain`), a re-fetched pull request still has the same `head.sha` as the event, the override label is present, and the **latest** timeline `labeled` event for `agent-config-reviewed` was created by that same `sender` (stale workflow deliveries after someone else re-applied the label are rejected). Self-approval checks require every listed PR commit to have linked `author.login` and `committer.login` values (no git name/email fallback); `web-flow` is the only special-cased committer. If the commits API returns fewer commits than `pull_request.commits`, override is invalid.
 
 **On all other events** (for example `synchronize`, `reopened`): override is valid only when the label is present, the **latest** timeline `labeled` event for that label is from an eligible actor, and that event’s `created_at` is **strictly after** “head activity” for the current `head.sha`:
 
@@ -95,6 +97,10 @@ Missing timeline, PR-scoped runs, or permissions data → **fail closed**.
 On `pull_request` **`synchronize`** and **`reopened`**, the action clears a stale `agent-config-reviewed` label: it **lists** issue labels first and calls **DELETE only when the label is present**. A **404** from DELETE is treated as success (already removed). **403**, **5xx**, or other errors when the label was present **fail the job**. A clean PR with no override label does not call DELETE and does not fail.
 
 Timeline `head_ref_force_pushed` and `reopened` events **must** include `created_at`; otherwise override validation **fails closed**.
+
+### Limitations
+
+- **Contributor identity for override:** Eligibility uses GitHub’s linked `author.login` / `committer.login` on each PR commit, not independent verification of git commit email. A maintainer whose email is mis-attributed on a contributor’s commit could theoretically be treated as a contributor; teams should protect branch write access and treat override as operational policy, not cryptographic proof of identity.
 
 ### Fork PRs
 
