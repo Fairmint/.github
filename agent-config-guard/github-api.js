@@ -28,6 +28,7 @@ export function earliestPullRequestWorkflowRunCreatedAt(
   pullNumber,
   headSha,
   workflowId,
+  maxCreatedAtExclusive,
 ) {
   if (workflowId == null || workflowId === '') return null;
   /** @type {string | null} */
@@ -35,9 +36,9 @@ export function earliestPullRequestWorkflowRunCreatedAt(
   for (const run of runs) {
     if (String(run.workflow_id) !== String(workflowId)) continue;
     if (!workflowRunMatchesPullRequest(run, pullNumber, headSha)) continue;
-    if (typeof run.created_at === 'string' && (!earliest || run.created_at < earliest)) {
-      earliest = run.created_at;
-    }
+    if (typeof run.created_at !== 'string') continue;
+    if (maxCreatedAtExclusive && run.created_at >= maxCreatedAtExclusive) continue;
+    if (!earliest || run.created_at < earliest) earliest = run.created_at;
   }
   return earliest;
 }
@@ -210,6 +211,7 @@ export function createGithubClient(token) {
       headSha,
       pullNumber,
       workflowId,
+      maxCreatedAtExclusive,
     ) {
       /** @type {string | null} */
       let earliest = null;
@@ -225,6 +227,7 @@ export function createGithubClient(token) {
           pullNumber,
           headSha,
           workflowId,
+          maxCreatedAtExclusive,
         );
         if (
           pageEarliest &&
@@ -358,11 +361,16 @@ export function createGithubClient(token) {
         await request(`/repos/${owner}/${repo}/labels/${encodeURIComponent(name)}`);
       } catch (err) {
         if (/** @type {{ status?: number }} */ (err).status !== 404) throw err;
-        await request(`/repos/${owner}/${repo}/labels`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, color, description }),
-        });
+        try {
+          await request(`/repos/${owner}/${repo}/labels`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, color, description }),
+          });
+        } catch (createErr) {
+          if (/** @type {{ status?: number }} */ (createErr).status === 422) return;
+          throw createErr;
+        }
       }
     },
   };

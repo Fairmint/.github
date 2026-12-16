@@ -22,6 +22,7 @@ export const SETUP_JS_SIZE_THRESHOLD_BYTES = 500 * 1024;
 
 const WORKFLOW_PATH_RE = /^\.github\/workflows\/.+\.ya?ml$/i;
 const COMPOSITE_ACTION_PATH_RE = /^\.github\/actions\/.+\/action\.ya?ml$/i;
+const ANY_ACTION_MANIFEST_RE = /(^|\/)action\.ya?ml$/i;
 
 /**
  * @param {string} filename
@@ -117,6 +118,12 @@ export function matchesGuardedPath(filename, extraPaths = []) {
       reason: 'matches guarded composite action definition under `.github/actions/**/action.y{a,}ml`',
     };
   }
+  if (ANY_ACTION_MANIFEST_RE.test(normalized)) {
+    return {
+      matched: true,
+      reason: 'matches composite action manifest `action.yml` / `action.yaml` (any depth)',
+    };
+  }
   for (const pattern of extraPaths) {
     const trimmed = pattern.trim();
     if (!trimmed) continue;
@@ -154,7 +161,34 @@ export function flagPathsFromFile(file, extraPaths = []) {
  */
 export function isWorkflowOrCompositeActionFile(filename) {
   const n = normalizeRepoPath(filename);
-  return WORKFLOW_PATH_RE.test(n) || COMPOSITE_ACTION_PATH_RE.test(n);
+  return (
+    WORKFLOW_PATH_RE.test(n) ||
+    COMPOSITE_ACTION_PATH_RE.test(n) ||
+    ANY_ACTION_MANIFEST_RE.test(n)
+  );
+}
+
+/**
+ * @param {string} workflowFilename
+ * @param {string} usesValue
+ */
+export function resolveLocalActionDirectory(workflowFilename, usesValue) {
+  if (!usesValue.startsWith('./') && !usesValue.startsWith('../')) return null;
+  const wf = normalizeRepoPath(workflowFilename);
+  const slash = wf.lastIndexOf('/');
+  const wfDir = slash >= 0 ? wf.slice(0, slash) : '';
+  let rel = normalizeRepoPath(usesValue);
+  if (rel.startsWith('./')) rel = rel.slice(2);
+  const combined = wfDir ? `${wfDir}/${rel}` : rel;
+  return combined.replace(/\/+$/, '');
+}
+
+/**
+ * @param {string} actionDir
+ * @returns {string[]}
+ */
+export function localActionManifestCandidates(actionDir) {
+  return [`${actionDir}/action.yml`, `${actionDir}/action.yaml`];
 }
 
 /**
@@ -174,11 +208,36 @@ export function parseUsesValue(raw) {
 }
 
 /**
- * Step `run:` block scalars only (`- run: |` / `- run: >`). Job IDs named `run` are not skipped.
+ * Step `run:` block scalars (`run: |` / `run: >` with optional chomping/indent). Never bare `run:`.
  * @param {string} trimmedLine
  */
-function isRunStepBlockScalarStart(trimmedLine) {
-  return /^-\s+run\s*:\s*(\||>)[-+0-9]*\s*(?:#.*)?$/i.test(trimmedLine);
+function isRunBlockScalarStart(trimmedLine) {
+  if (/^\s*run\s*:\s*$/i.test(trimmedLine)) return false;
+  return /^\s*run\s*:\s*(\||>)[-+0-9]*\s*(?:#.*)?$/i.test(trimmedLine);
+}
+
+/**
+ * @param {string} trimmedLine
+ * @returns {boolean}
+ */
+function usesLineHasNonPlainKey(trimmedLine) {
+  if (trimmedLine.includes('{') && trimmedLine.includes('}')) return false;
+  const keyPrefix = trimmedLine.split(':')[0] ?? '';
+  if (
+    (/^(?:-\s*)?["'][^"']*\\/.test(trimmedLine) && /uses/i.test(keyPrefix.replace(/\\/g, ''))) ||
+    /^(?:-\s*)?["'][^"']*\\u[0-9a-fA-F]{4}/.test(trimmedLine)
+  ) {
+    return true;
+  }
+  const keyMatch = trimmedLine.match(/^(?:-\s*)?(.+?)\s*:\s*/);
+  if (!keyMatch) return false;
+  const rawKey = keyMatch[1].trim();
+  if (!/uses/i.test(rawKey.replace(/["']/g, ''))) return false;
+  if (/^uses$/i.test(rawKey)) return false;
+  if (/^["']uses["']$/i.test(rawKey)) {
+    return /\\/.test(rawKey);
+  }
+  return true;
 }
 
 /**
@@ -200,6 +259,9 @@ function parseFlowMappingUses(line) {
 }
 
 function parseUsesKeyOnLine(trimmedLine) {
+  if (usesLineHasNonPlainKey(trimmedLine)) {
+    return { unparseable: true };
+  }
   const patterns = [
     /^-\s*(?:["']uses["']|uses)\s*:\s*(.*)$/i,
     /^(?:["']uses["']|uses)\s*:\s*(.*)$/i,
@@ -266,7 +328,7 @@ export function scanUsesInWorkflowContent(content) {
       else continue;
     }
 
-    if (isRunStepBlockScalarStart(trimmed)) {
+    if (isRunBlockScalarStart(trimmed)) {
       runBlock = { indent: runKeyColumn(raw) };
       continue;
     }
@@ -277,6 +339,15 @@ export function scanUsesInWorkflowContent(content) {
       parseUsesKeyOnLine(trimmed);
 
     if (keyHit) {
+      if (keyHit.unparseable) {
+        hits.push({
+          line: lineNo,
+          value: '',
+          parseIssue: 'uses key is not a plain uses reference (fail closed)',
+        });
+        pending = null;
+        continue;
+      }
       if (keyHit.blockScalar || keyHit.value === null) {
         pending = { line: lineNo, indent: lineIndent(raw) };
       } else if (!keyHit.value) {
@@ -370,7 +441,7 @@ export function scanUsesInWorkflowPatch(patch) {
         else continue;
       }
 
-      if (isRunStepBlockScalarStart(trimmed)) {
+      if (isRunBlockScalarStart(trimmed)) {
         runBlock = { indent: runKeyColumn(body) };
         continue;
       }
@@ -380,6 +451,15 @@ export function scanUsesInWorkflowPatch(patch) {
         parseUsesKeyOnLine(`- ${trimmed}`);
 
       if (keyHit) {
+        if (keyHit.unparseable) {
+          hits.push({
+            line: newLine,
+            value: '',
+            parseIssue: 'uses key is not a plain uses reference (fail closed)',
+          });
+          pending = null;
+          continue;
+        }
         if (keyHit.blockScalar || keyHit.value === null) {
           pending = { line: newLine, indent: lineIndent(body) };
         } else if (!keyHit.value) {
@@ -526,6 +606,62 @@ function findingFromUsesHit(hit, opts, filename) {
  * }} opts
  * @returns {{ file: string, line: number, value: string, reason: string }[]}
  */
+/**
+ * @param {PrFile} file
+ * @param {string | null | undefined} headContent
+ * @param {PrFile[]} prFiles
+ * @param {(path: string) => Promise<boolean>} manifestExistsAtHead
+ */
+export async function flagLocalActionUsesInWorkflow(
+  file,
+  headContent,
+  prFiles,
+  manifestExistsAtHead,
+) {
+  /** @type {{ file: string, line: number, value: string, reason: string }[]} */
+  const findings = [];
+  const wfPath = normalizeRepoPath(file.filename);
+  if (!WORKFLOW_PATH_RE.test(wfPath) || !headContent) return findings;
+
+  const scan = scanUsesInWorkflowContent(headContent);
+  for (const hit of scan.hits) {
+    if (hit.parseIssue || !hit.value?.startsWith('./')) continue;
+    const actionDir = resolveLocalActionDirectory(file.filename, hit.value);
+    if (!actionDir) continue;
+    const manifests = localActionManifestCandidates(actionDir);
+    const changedManifest = prFiles.find(
+      (f) =>
+        f.status !== 'removed' &&
+        manifests.some((m) => m.toLowerCase() === normalizeRepoPath(f.filename).toLowerCase()),
+    );
+    if (changedManifest) {
+      findings.push({
+        file: file.filename,
+        line: hit.line,
+        value: hit.value,
+        reason: `local action references \`${changedManifest.filename}\` changed in this PR`,
+      });
+      continue;
+    }
+    let resolved = false;
+    for (const m of manifests) {
+      if (await manifestExistsAtHead(m)) {
+        resolved = true;
+        break;
+      }
+    }
+    if (!resolved) {
+      findings.push({
+        file: file.filename,
+        line: hit.line,
+        value: hit.value,
+        reason: 'local uses: reference could not be resolved to action.yml/action.yaml (fail closed)',
+      });
+    }
+  }
+  return findings;
+}
+
 export function flagUsesFromWorkflowFile(file, opts) {
   const findings = [];
   if (!isWorkflowOrCompositeActionFile(file.filename)) return findings;

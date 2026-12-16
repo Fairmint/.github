@@ -52,6 +52,7 @@ Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insens
 - `.github/setup.js` (repo root path only; always flagged on any change)
 - `.github/workflows/agent-config-guard.yml` (caller workflow)
 - `.github/actions/**/action.yml` and `action.yaml` (composite action definitions — any edit is flagged, not only `uses:`)
+- Any `action.yml` / `action.yaml` at **any depth** (local composite actions outside `.github/actions/`)
 - Any **added/modified/renamed/copied/changed** `setup.js` elsewhere **larger than 500 KB** (blob metadata)
 - Workflow supply chain: for each changed workflow/composite file, the action loads **full base and head** contents at their commit SHAs (never PR patches), diffs `uses:` references, and flags new or changed non-allowlisted values — missing/unreadable head content or unparsable YAML **flags the file** (fail closed)
 
@@ -61,7 +62,8 @@ Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insens
 - **`docker://` references are never allowlisted** (digest-pinned or not); use GitHub Actions from approved owners instead
 - Non-allowlisted GitHub Action owners are flagged even when SHA-pinned
 - Allowlisted owners may use tags unless `require-sha-for-allowlisted` is set
-- Parser tolerates spacing/quotes around `uses`, values on the following line, quoted `"uses"` keys, and inline flow mappings (`- { uses: owner/action@v1 }`); it skips **step** `run: |` / `run: >` block bodies so script text is not scanned as YAML keys (a job id named `run` is still scanned)
+- Parser tolerates spacing/quotes around `uses`, values on the following line, plain quoted `"uses"` / `'uses'` keys, and inline flow mappings (`- { uses: owner/action@v1 }`); non-plain or backslash-escaped `uses` keys **fail closed**. It skips **step** `run: |` / `run: >` block bodies (including after `- name:`) so script text is not scanned as YAML keys (a job id named `run` is still scanned)
+- Changed workflows: local `uses: ./path` references flag when that action’s `action.yml`/`action.yaml` changed in the PR, or **fail closed** when the manifest cannot be resolved at head
 
 Renames match **old or new** paths; **deletions** still flag guarded paths.
 

@@ -2,6 +2,7 @@ import { appendFileSync } from 'node:fs';
 import {
   ALLOWLISTED_ACTION_OWNERS,
   flagPathsFromFile,
+  flagLocalActionUsesInWorkflow,
   flagUsesFromWorkflowFile,
   isOversizedSetupJs,
   isWorkflowOrCompositeActionFile,
@@ -55,7 +56,12 @@ export function writeStepSummary(markdown) {
  * @param {string} text
  */
 export function escapeMarkdownInline(text) {
-  return String(text).replace(/\r?\n/g, ' ');
+  let s = String(text).replace(/\r?\n/g, ' ');
+  s = s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  s = s.replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;');
+  s = s.replace(/\\/g, '\\\\');
+  s = s.replace(/([*_#[\]|()`])/g, '\\$1');
+  return s;
 }
 
 /**
@@ -63,7 +69,7 @@ export function escapeMarkdownInline(text) {
  * @param {string} text
  */
 export function markdownCodeSpan(text) {
-  const inner = String(text).replace(/\r?\n/g, ' ');
+  const inner = escapeMarkdownInline(String(text).replace(/\r?\n/g, ' '));
   let maxRun = 0;
   for (const m of inner.matchAll(/`+/g)) {
     maxRun = Math.max(maxRun, m[0].length);
@@ -146,8 +152,13 @@ export async function collectFindings(files, ctx) {
       requireShaForAllowlisted: ctx.requireShaForAllowlisted,
     };
 
+    const basePath =
+      file.status === 'renamed' && file.previous_filename
+        ? file.previous_filename
+        : file.filename;
+
     const [baseContent, headContent] = await Promise.all([
-      ctx.getFileContent(file.filename, 'base'),
+      ctx.getFileContent(basePath, 'base'),
       ctx.getFileContent(file.filename, 'head'),
     ]);
     const useFindings = flagUsesFromWorkflowFile(file, {
@@ -157,6 +168,21 @@ export async function collectFindings(files, ctx) {
     });
 
     for (const u of useFindings) {
+      findings.push({
+        message: `${u.file}:${u.line} → ${escapeMarkdownInline(u.value)} (${u.reason})`,
+        filename: u.file,
+        line: u.line,
+        value: u.value,
+      });
+    }
+
+    const localFindings = await flagLocalActionUsesInWorkflow(
+      file,
+      headContent,
+      files,
+      async (manifestPath) => (await ctx.getFileContent(manifestPath, 'head')) != null,
+    );
+    for (const u of localFindings) {
       findings.push({
         message: `${u.file}:${u.line} → ${escapeMarkdownInline(u.value)} (${u.reason})`,
         filename: u.file,
@@ -328,6 +354,7 @@ export function getPullRequestFromEvent(event) {
  *     headSha: string,
  *     pullNumber: number,
  *     workflowId: string | number,
+ *     maxCreatedAtExclusive?: string,
  *   ) => Promise<string | null>,
  * }} GuardDeps
  */
@@ -625,11 +652,14 @@ export function findLatestHeadRefForcePushedCreatedAt(events) {
  * @param {...(string | null | undefined)} otherIsoTimestamps
  */
 export function computeHeadActivityFloor(earliestRunCreatedAt, ...otherIsoTimestamps) {
-  let floor = earliestRunCreatedAt;
+  /** @type {string[]} */
+  const candidates = [];
+  if (earliestRunCreatedAt) candidates.push(earliestRunCreatedAt);
   for (const iso of otherIsoTimestamps) {
-    if (iso && iso > floor) floor = iso;
+    if (iso) candidates.push(iso);
   }
-  return floor;
+  if (candidates.length === 0) return null;
+  return candidates.reduce((max, iso) => (iso > max ? iso : max));
 }
 
 /**
@@ -713,9 +743,18 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
     return { valid: false, reason: 'workflow' };
   }
 
-  let earliestRun;
+  let earliestRunBeforeLabel;
+  let earliestRunAny;
   try {
-    earliestRun = await deps.getEarliestPullRequestRunCreatedAtForHead(
+    earliestRunBeforeLabel = await deps.getEarliestPullRequestRunCreatedAtForHead(
+      owner,
+      repo,
+      headSha,
+      pr.number,
+      workflowId,
+      labelAt,
+    );
+    earliestRunAny = await deps.getEarliestPullRequestRunCreatedAtForHead(
       owner,
       repo,
       headSha,
@@ -726,7 +765,7 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
     coreWarning(`Could not list workflow runs for head SHA: ${err.message}`);
     return { valid: false, reason: 'runs' };
   }
-  if (!earliestRun) return { valid: false, reason: 'runs' };
+  if (!earliestRunAny) return { valid: false, reason: 'runs' };
 
   const forcePushFloor = headRefForcePushTimelineFloor(events);
   if (!forcePushFloor.ok) {
@@ -739,10 +778,20 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
   }
 
   const headFirstSeen = computeHeadActivityFloor(
-    earliestRun,
+    earliestRunBeforeLabel,
     forcePushFloor.latest,
     reopenedFloor.latest,
   );
+
+  if (!headFirstSeen) {
+    return {
+      valid: true,
+      by: labelActor,
+      sha: headSha,
+      role: actorCheck.role,
+      permission: actorCheck.permission,
+    };
+  }
 
   if (!isIsoAfter(labelAt, headFirstSeen)) {
     return { valid: false, reason: 'stale' };
