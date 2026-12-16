@@ -2,9 +2,12 @@ import { readFileSync } from 'node:fs';
 import { createGithubClient } from './github-api.js';
 import { coreError, runGuard } from './run-guard.js';
 
+function inputEnvKey(name) {
+  return `INPUT_${name.replace(/ /g, '_').toUpperCase()}`;
+}
+
 function readInput(name, defaultValue = '') {
-  const key = `INPUT_${name.replace(/ /g, '_').toUpperCase().replace(/-/g, '_')}`;
-  return process.env[key] ?? defaultValue;
+  return process.env[inputEnvKey(name)] ?? defaultValue;
 }
 
 function readBooleanInput(name, defaultValue) {
@@ -13,9 +16,7 @@ function readBooleanInput(name, defaultValue) {
 }
 
 async function main() {
-  const token =
-    process.env.INPUT_GITHUB_TOKEN ||
-    process.env.GITHUB_TOKEN;
+  const token = readInput('github-token') || process.env.GITHUB_TOKEN;
   if (!token) {
     coreError('GITHUB_TOKEN is required');
     process.exitCode = 1;

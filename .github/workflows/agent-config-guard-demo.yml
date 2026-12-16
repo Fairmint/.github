@@ -22,3 +22,5 @@ jobs:
       # reads PR files exclusively via the REST API (no PR code execution).
       - uses: actions/checkout@v4
       - uses: ./agent-config-guard
+        with:
+          github-token: ${{ github.token }}
