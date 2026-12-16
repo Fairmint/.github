@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  agent-config-guard-unit-tests:
+    name: agent-config-guard unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run node:test
+        run: node --test agent-config-guard/test/**/*.test.js
+        working-directory: ${{ github.workspace }}

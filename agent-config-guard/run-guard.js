@@ -1,0 +1,520 @@
+import { appendFileSync } from 'node:fs';
+import {
+  ALLOWLISTED_ACTION_OWNERS,
+  flagPathsFromFile,
+  flagUsesFromWorkflowFile,
+  isOversizedSetupJs,
+  isWorkflowOrCompositeActionFile,
+  shouldMeasureSetupJsSize,
+} from './match.js';
+
+export const OVERRIDE_LABEL = 'agent-config-reviewed';
+export const CHANGE_LABEL = 'agent-config-change';
+export const COMMENT_MARKER = '<!-- agent-config-guard -->';
+export const MAX_PR_FILES = 3000;
+
+/**
+ * @param {string} message
+ */
+export function coreWarning(message) {
+  const escaped = message.replace(/\r?\n/g, '%0A');
+  console.log(`::warning::${escaped}`);
+}
+
+/**
+ * @param {string} message
+ */
+export function coreError(message) {
+  const escaped = message.replace(/\r?\n/g, '%0A');
+  console.log(`::error::${escaped}`);
+}
+
+/**
+ * @param {string} name
+ * @param {string} value
+ */
+export function setOutput(name, value) {
+  const file = process.env.GITHUB_OUTPUT;
+  if (!file) return;
+  const safe = String(value).replace(/\n/g, '%0A');
+  appendFileSync(file, `${name}=${safe}\n`);
+}
+
+/**
+ * @param {string} markdown
+ */
+export function writeStepSummary(markdown) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (file) appendFileSync(file, `${markdown}\n`);
+}
+
+/**
+ * @param {string} raw
+ * @returns {string[]}
+ */
+export function parseCsvInput(raw) {
+  if (!raw || !raw.trim()) return [];
+  return raw.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * @param {string[]} extraAllowlist
+ */
+export function buildAllowlistedOwners(extraAllowlist) {
+  const owners = new Set(
+    ALLOWLISTED_ACTION_OWNERS.map((o) => o.toLowerCase()),
+  );
+  for (const o of extraAllowlist) owners.add(o.toLowerCase());
+  return owners;
+}
+
+/**
+ * @typedef {{
+ *   message: string,
+ *   filename?: string,
+ *   line?: number,
+ *   value?: string,
+ * }} Finding
+ */
+
+/**
+ * @param {import('./match.js').PrFile[]} files
+ * @param {{
+ *   extraPaths: string[],
+ *   allowlistedOwners: Set<string>,
+ *   requireShaForAllowlisted: boolean,
+ *   getBlobSize: (path: string, blobSha: string) => Promise<number | null>,
+ *   getFileContent: (path: string, ref: 'base' | 'head') => Promise<string | null>,
+ *   baseSha: string,
+ *   headSha: string,
+ * }} ctx
+ * @returns {Promise<Finding[]>}
+ */
+export async function collectFindings(files, ctx) {
+  /** @type {Finding[]} */
+  const findings = [];
+
+  for (const file of files) {
+    for (const hit of flagPathsFromFile(file, ctx.extraPaths)) {
+      findings.push({
+        message: hit.reason,
+        filename: hit.filename,
+      });
+    }
+
+    if (shouldMeasureSetupJsSize(file.filename, file.status) && file.sha) {
+      const size = await ctx.getBlobSize(file.filename, file.sha);
+      if (size != null && isOversizedSetupJs(size)) {
+        findings.push({
+          message: `added/modified setup.js larger than 500 KB (${size} bytes)`,
+          filename: file.filename,
+        });
+      }
+    }
+  }
+
+  for (const file of files) {
+    if (!isWorkflowOrCompositeActionFile(file.filename)) continue;
+    if (file.status === 'removed') continue;
+
+    /** @type {import('./match.js').PrFile & { patch?: string }} */
+    const wfOpts = {
+      allowlistedOwners: ctx.allowlistedOwners,
+      requireShaForAllowlisted: ctx.requireShaForAllowlisted,
+    };
+
+    let useFindings;
+    if (file.patch) {
+      useFindings = flagUsesFromWorkflowFile(file, wfOpts);
+    } else {
+      const [baseContent, headContent] = await Promise.all([
+        ctx.getFileContent(file.filename, 'base'),
+        ctx.getFileContent(file.filename, 'head'),
+      ]);
+      useFindings = flagUsesFromWorkflowFile(file, {
+        ...wfOpts,
+        baseContent: baseContent ?? '',
+        headContent: headContent ?? '',
+      });
+    }
+
+    for (const u of useFindings) {
+      findings.push({
+        message: `${u.file}:${u.line} → ${u.value} (${u.reason})`,
+        filename: u.file,
+        line: u.line,
+        value: u.value,
+      });
+    }
+  }
+
+  return dedupeFindings(findings);
+}
+
+/**
+ * @param {Finding[]} findings
+ */
+function dedupeFindings(findings) {
+  const seen = new Set();
+  return findings.filter((f) => {
+    const key = `${f.filename ?? ''}|${f.line ?? ''}|${f.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * @param {Finding[]} findings
+ */
+export function formatFindingsForComment(findings) {
+  if (findings.length === 0) {
+    return `${COMMENT_MARKER}
+### Agent config guard
+
+No agent-config or high-risk workflow changes detected in this PR.`;
+  }
+
+  const list = findings
+    .map((f) => `- \`${f.filename}\`${f.line ? `:${f.line}` : ''} — ${f.message}`)
+    .join('\n');
+
+  return `${COMMENT_MARKER}
+### Agent config guard — review required
+
+This PR touches files that can make AI agents or editors **run code automatically**, or changes third-party GitHub Actions references.
+
+**Flagged items:**
+${list}
+
+**What to review**
+- Session-start hooks (e.g. \`.cursor/environment.json\`, \`.claude/settings.json\`, \`.gemini/settings.json\`)
+- Always-applied rules that shell out (e.g. \`.cursor/rules/*.mdc\`)
+- VS Code \`tasks.json\` configured to run on folder open
+- Large \`setup.js\` loaders (e.g. \`node .github/setup.js\`)
+- Unpinned or non-allowlisted \`uses:\` action references in workflows
+
+**Override:** A maintainer who is **not** the PR author must add the \`${OVERRIDE_LABEL}\` label after manual review. New commits invalidate an existing override.`;
+}
+
+/**
+ * @param {{
+ *   actorLogin: string,
+ *   prAuthorLogin: string,
+ *   role_name?: string,
+ *   permission?: string,
+ * }} perm
+ */
+export function isValidOverridePermission(perm) {
+  if (perm.actorLogin === perm.prAuthorLogin) return false;
+  const role = perm.role_name?.toLowerCase();
+  if (role === 'admin' || role === 'maintain') return true;
+  if (perm.permission === 'admin') return true;
+  return false;
+}
+
+/**
+ * @param {object} event
+ */
+export function getPullRequestFromEvent(event) {
+  if (event.pull_request) return event.pull_request;
+  return null;
+}
+
+/**
+ * @typedef {{
+ *   listPullFiles: (owner: string, repo: string, pullNumber: number) => Promise<import('./match.js').PrFile[]>,
+ *   getBlobSize: (owner: string, repo: string, blobSha: string) => Promise<number | null>,
+ *   getFileContent: (owner: string, repo: string, path: string, ref: string) => Promise<string | null>,
+ *   listTimelineEvents: (owner: string, repo: string, issueNumber: number) => Promise<object[]>,
+ *   getCollaboratorPermission: (owner: string, repo: string, username: string) => Promise<{ role_name?: string, permission?: string }>,
+ *   listIssueComments: (owner: string, repo: string, issueNumber: number) => Promise<{ id: number, body?: string }[]>,
+ *   createIssueComment: (owner: string, repo: string, issueNumber: number, body: string) => Promise<void>,
+ *   updateIssueComment: (owner: string, repo: string, commentId: number, body: string) => Promise<void>,
+ *   listLabelsOnIssue: (owner: string, repo: string, issueNumber: number) => Promise<{ name: string }[]>,
+ *   addLabelsToIssue: (owner: string, repo: string, issueNumber: number, labels: string[]) => Promise<void>,
+ *   removeLabelFromIssue: (owner: string, repo: string, issueNumber: number, label: string) => Promise<void>,
+ *   ensureLabelExists: (owner: string, repo: string, name: string, color: string, description: string) => Promise<void>,
+ * }} GuardDeps
+ */
+
+/**
+ * @param {{
+ *   event: object,
+ *   eventName: string,
+ *   repository: { owner: { login: string }, name: string },
+ *   inputs: { extraAllowlist: string, extraPaths: string, requireShaForAllowlisted: boolean },
+ *   deps: GuardDeps,
+ * }} options
+ */
+export async function runGuard(options) {
+  const { event, eventName, repository, inputs, deps } = options;
+  const pr = getPullRequestFromEvent(event);
+  if (!pr) {
+    writeStepSummary('### Agent config guard\n\nSkipped: not a `pull_request` event.');
+    return { outcome: 'skipped', findings: [] };
+  }
+
+  const owner = repository.owner.login;
+  const repo = repository.name;
+  const prNumber = pr.number;
+  const headSha = pr.head?.sha;
+  const baseSha = pr.base?.sha;
+
+  const extraPaths = parseCsvInput(inputs.extraPaths);
+  const extraAllowlist = parseCsvInput(inputs.extraAllowlist);
+  const allowlistedOwners = buildAllowlistedOwners(extraAllowlist);
+  const requireShaForAllowlisted = inputs.requireShaForAllowlisted;
+
+  let files;
+  try {
+    files = await deps.listPullFiles(owner, repo, prNumber);
+  } catch (err) {
+    coreError(`Failed to list pull request files: ${err.message}`);
+    throw err;
+  }
+
+  if (files.length > MAX_PR_FILES) {
+    const msg = `PR has more than ${MAX_PR_FILES} changed files; too large to verify safely.`;
+    coreError(msg);
+    writeStepSummary(`### Agent config guard\n\n${msg}`);
+    return { outcome: 'failed', findings: [], error: msg };
+  }
+
+  const findings = await collectFindings(files, {
+    extraPaths,
+    allowlistedOwners,
+    requireShaForAllowlisted,
+    baseSha,
+    headSha,
+    getBlobSize: async (path, blobSha) =>
+      deps.getBlobSize(owner, repo, blobSha),
+    getFileContent: async (path, which) => {
+      const ref = which === 'head' ? headSha : baseSha;
+      if (!ref) return null;
+      return deps.getFileContent(owner, repo, path, ref);
+    },
+  });
+
+  if (eventName === 'synchronize') {
+    try {
+      await deps.removeLabelFromIssue(owner, repo, prNumber, OVERRIDE_LABEL);
+    } catch (err) {
+      if (!isPermissionError(err)) coreWarning(`Could not remove stale ${OVERRIDE_LABEL} label: ${err.message}`);
+      else coreWarning(`Fork PR or insufficient permissions; could not remove stale ${OVERRIDE_LABEL} label.`);
+    }
+  }
+
+  const labelsOnIssue = await safeListLabels(deps, owner, repo, prNumber);
+  const hasChangeLabel = labelsOnIssue.some((l) => l.name === CHANGE_LABEL);
+  const hasOverrideLabel = labelsOnIssue.some((l) => l.name === OVERRIDE_LABEL);
+
+  let override = { valid: false };
+  if (findings.length > 0 && eventName !== 'synchronize' && hasOverrideLabel) {
+    override = await evaluateOverride(deps, owner, repo, pr, labelsOnIssue);
+  }
+
+  const commentBody = formatFindingsForComment(findings);
+  await safeUpsertComment(deps, owner, repo, prNumber, commentBody, findings.length === 0);
+
+  if (findings.length > 0) {
+    await safeEnsureAndSetLabel(deps, owner, repo, prNumber, CHANGE_LABEL, 'd93f0b', 'PR touches agent auto-run or workflow action config');
+    if (hasChangeLabel === false) {
+      // label added above
+    }
+  } else {
+    await safeRemoveLabel(deps, owner, repo, prNumber, CHANGE_LABEL);
+  }
+
+  const summaryParts = ['### Agent config guard', ''];
+  if (findings.length === 0) {
+    summaryParts.push('**Result:** pass — no flagged files.');
+  } else if (override.valid) {
+    summaryParts.push(
+      `**Result:** pass with override — flagged ${findings.length} item(s).`,
+      '',
+      `Override by \`${override.by}\` (${override.role ?? override.permission ?? 'maintainer'}).`,
+    );
+  } else {
+    summaryParts.push(
+      `**Result:** fail — ${findings.length} flagged item(s).`,
+      '',
+      'Add maintainer review and the `agent-config-reviewed` label to override.',
+    );
+  }
+  if (findings.length > 0) {
+    summaryParts.push('', '**Findings:**');
+    for (const f of findings) {
+      summaryParts.push(`- ${f.filename ?? '?'} — ${f.message}`);
+    }
+  }
+  if (eventName === 'synchronize' && findings.length > 0) {
+    summaryParts.push('', '_New commits cleared any previous override; maintainer must re-review._');
+  }
+  writeStepSummary(summaryParts.join('\n'));
+
+  setOutput('flagged', findings.length > 0 ? 'true' : 'false');
+  setOutput('finding-count', String(findings.length));
+
+  if (findings.length === 0) {
+    return { outcome: 'pass', findings: [] };
+  }
+  if (override.valid) {
+    return { outcome: 'pass_override', findings, override };
+  }
+  if (eventName === 'synchronize') {
+    return { outcome: 'fail_stale', findings };
+  }
+  return { outcome: 'fail', findings };
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {object} pr
+ */
+export async function evaluateOverride(deps, owner, repo, pr) {
+  let events;
+  try {
+    events = await deps.listTimelineEvents(owner, repo, pr.number);
+  } catch (err) {
+    coreWarning(`Could not read issue timeline for override: ${err.message}`);
+    return { valid: false };
+  }
+
+  /** @type {object | undefined} */
+  let latestLabel;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.event === 'labeled' && ev.label?.name === OVERRIDE_LABEL) {
+      latestLabel = ev;
+      break;
+    }
+  }
+  if (!latestLabel?.actor?.login) return { valid: false };
+
+  const actorLogin = latestLabel.actor.login;
+  const prAuthorLogin = pr.user?.login ?? '';
+  if (actorLogin === prAuthorLogin) return { valid: false, reason: 'author' };
+
+  let perm;
+  try {
+    perm = await deps.getCollaboratorPermission(owner, repo, actorLogin);
+  } catch (err) {
+    coreWarning(`Could not read permission for @${actorLogin}: ${err.message}`);
+    return { valid: false };
+  }
+
+  const ok = isValidOverridePermission({
+    actorLogin,
+    prAuthorLogin,
+    role_name: perm.role_name,
+    permission: perm.permission,
+  });
+  if (!ok) return { valid: false, reason: 'permission' };
+
+  return {
+    valid: true,
+    by: actorLogin,
+    role: perm.role_name,
+    permission: perm.permission,
+  };
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {number} issueNumber
+ */
+async function safeListLabels(deps, owner, repo, issueNumber) {
+  try {
+    return await deps.listLabelsOnIssue(owner, repo, issueNumber);
+  } catch (err) {
+    if (isPermissionError(err)) {
+      coreWarning(`Cannot list labels (fork PR or read-only token): ${err.message}`);
+      return [];
+    }
+    throw err;
+  }
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {number} issueNumber
+ * @param {string} body
+ * @param {boolean} nothingFlagged
+ */
+async function safeUpsertComment(deps, owner, repo, issueNumber, body, nothingFlagged) {
+  try {
+    const comments = await deps.listIssueComments(owner, repo, issueNumber);
+    const existing = comments.find((c) => c.body?.includes(COMMENT_MARKER));
+    if (existing) {
+      await deps.updateIssueComment(owner, repo, existing.id, body);
+    } else if (!nothingFlagged) {
+      await deps.createIssueComment(owner, repo, issueNumber, body);
+    }
+  } catch (err) {
+    if (isPermissionError(err)) {
+      coreWarning(`Cannot post or update PR comment (typical on fork PRs): ${err.message}`);
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {number} issueNumber
+ * @param {string} name
+ * @param {string} color
+ * @param {string} description
+ */
+async function safeEnsureAndSetLabel(deps, owner, repo, issueNumber, name, color, description) {
+  try {
+    await deps.ensureLabelExists(owner, repo, name, color, description);
+    const labels = await deps.listLabelsOnIssue(owner, repo, issueNumber);
+    if (!labels.some((l) => l.name === name)) {
+      await deps.addLabelsToIssue(owner, repo, issueNumber, [name]);
+    }
+  } catch (err) {
+    if (isPermissionError(err)) {
+      coreWarning(`Cannot add label \`${name}\` (typical on fork PRs): ${err.message}`);
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {number} issueNumber
+ * @param {string} name
+ */
+async function safeRemoveLabel(deps, owner, repo, issueNumber, name) {
+  try {
+    await deps.removeLabelFromIssue(owner, repo, issueNumber, name);
+  } catch (err) {
+    if (isPermissionError(err)) {
+      coreWarning(`Cannot remove label \`${name}\` (typical on fork PRs): ${err.message}`);
+      return;
+    }
+    if (err.status === 404) return;
+    throw err;
+  }
+}
+
+/**
+ * @param {unknown} err
+ */
+function isPermissionError(err) {
+  const status = /** @type {{ status?: number }} */ (err).status;
+  return status === 403 || status === 401;
+}
