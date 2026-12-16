@@ -244,6 +244,167 @@ function isRunBlockScalarStart(trimmedLine) {
   return /^\s*run\s*:\s*(\||>)[-+0-9]*\s*(?:#.*)?$/i.test(trimmedLine);
 }
 
+export const YAML_HARD_FAIL_PARSE_ISSUE =
+  'YAML construct is not safely parseable (fail closed)';
+
+/**
+ * @param {string} line
+ */
+function stripGitHubExpressions(line) {
+  return line.replace(/\$\{\{[\s\S]*?\}\}/g, '');
+}
+
+/**
+ * @param {string} line
+ */
+function stripYamlLineComment(line) {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += ch;
+      i += 1;
+      while (i < line.length) {
+        if (line[i] === '\\' && q === '"') {
+          out += line.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        out += line[i];
+        if (line[i] === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '#') break;
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * @param {string} line
+ */
+function stripQuotedScalars(line) {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < line.length) {
+        if (ch === '"' && line[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (line[i] === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * @param {string} trimmedLine
+ * @returns {string | null}
+ */
+function quotedYamlMappingKeysContainBackslash(trimmedLine) {
+  const patterns = [
+    /(?:^|[\s,{\[])(["'])((?:\\.|(?!\1).)*)\1\s*:/g,
+    /^-\s*(["'])((?:\\.|(?!\1).)*)\1\s*:/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(trimmedLine)) !== null) {
+      if (/\\/.test(m[2])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * @param {string} trimmedLine
+ * @param {number} openCurl
+ * @param {number} openSquare
+ * @returns {{ issue: string | null, openCurl: number, openSquare: number }}
+ */
+export function workflowLineYamlHardFail(trimmedLine, openCurl, openSquare) {
+  if (!trimmedLine || trimmedLine.startsWith('#')) {
+    return { issue: null, openCurl, openSquare };
+  }
+
+  if (openCurl > 0 || openSquare > 0) {
+    return {
+      issue: YAML_HARD_FAIL_PARSE_ISSUE,
+      openCurl,
+      openSquare,
+    };
+  }
+
+  if (quotedYamlMappingKeysContainBackslash(trimmedLine)) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
+  }
+  if (/(?:^|\s)\?\s+\S/.test(trimmedLine)) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
+  }
+  if (/\b<<:\s/.test(trimmedLine)) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
+  }
+  if (/(?:^|[\s,{\[])\*\w+\s*:/.test(trimmedLine)) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
+  }
+  if (/:\s*\*\w+/.test(trimmedLine)) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
+  }
+
+  const forBrackets = stripQuotedScalars(
+    stripGitHubExpressions(stripYamlLineComment(trimmedLine)),
+  );
+  let curl = openCurl;
+  let square = openSquare;
+  for (const ch of forBrackets) {
+    if (ch === '{') curl += 1;
+    if (ch === '}') curl -= 1;
+    if (ch === '[') square += 1;
+    if (ch === ']') square -= 1;
+  }
+  if (curl < 0 || square < 0) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl: 0, openSquare: 0 };
+  }
+  if (curl > 0 || square > 0) {
+    return {
+      issue: YAML_HARD_FAIL_PARSE_ISSUE,
+      openCurl: curl,
+      openSquare: square,
+    };
+  }
+  return { issue: null, openCurl: curl, openSquare: square };
+}
+
+/** @deprecated use {@link workflowLineYamlHardFail} */
+export function workflowLineStructuralParseIssue(trimmedLine) {
+  return workflowLineYamlHardFail(trimmedLine, 0, 0).issue;
+}
+
+/** @deprecated use {@link workflowLineYamlHardFail} */
+export function workflowLineFlowDebtIssue(trimmedLine, openCurl, openSquare) {
+  return workflowLineYamlHardFail(trimmedLine, openCurl, openSquare);
+}
+
 /**
  * @param {string} trimmedLine
  * @returns {boolean}
@@ -405,6 +566,8 @@ export function scanUsesInWorkflowContent(content) {
   let pending = null;
   /** @type {{ indent: number } | null} */
   let runBlock = null;
+  let flowCurl = 0;
+  let flowSquare = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
@@ -423,6 +586,15 @@ export function scanUsesInWorkflowContent(content) {
     }
 
     const lineNo = i + 1;
+    const hardFail = workflowLineYamlHardFail(trimmed, flowCurl, flowSquare);
+    flowCurl = hardFail.openCurl;
+    flowSquare = hardFail.openSquare;
+    if (hardFail.issue) {
+      hits.push({ line: lineNo, value: '', parseIssue: hardFail.issue });
+      pending = null;
+      continue;
+    }
+
     const keyHit =
       parseUsesKeyOnLine(trimmed.startsWith('-') ? trimmed : `- ${trimmed}`) ??
       parseUsesKeyOnLine(trimmed);
@@ -509,6 +681,8 @@ export function scanUsesInWorkflowPatch(patch) {
   let pending = null;
   /** @type {{ indent: number } | null} */
   let runBlock = null;
+  let flowCurl = 0;
+  let flowSquare = 0;
 
   for (const line of normalizeWorkflowYamlNewlines(patch).split('\n')) {
     if (line.startsWith('@@')) {
@@ -532,6 +706,15 @@ export function scanUsesInWorkflowPatch(patch) {
 
       if (isRunBlockScalarStart(trimmed)) {
         runBlock = { indent: runKeyColumn(body) };
+        continue;
+      }
+
+      const hardFail = workflowLineYamlHardFail(trimmed, flowCurl, flowSquare);
+      flowCurl = hardFail.openCurl;
+      flowSquare = hardFail.openSquare;
+      if (hardFail.issue) {
+        hits.push({ line: newLine, value: '', parseIssue: hardFail.issue });
+        pending = null;
         continue;
       }
 

@@ -63,7 +63,7 @@ Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insens
 - Non-allowlisted GitHub Action owners are flagged even when SHA-pinned
 - Allowlisted owners may use tags unless `require-sha-for-allowlisted` is set
 - Parser tolerates spacing/quotes around `uses`, values on the following line, plain quoted `"uses"` / `'uses'` keys, and inline flow mappings (`- { uses: owner/action@v1 }`); non-plain or backslash-escaped `uses` keys **fail closed**. It skips **step** `run: |` / `run: >` block bodies (including after `- name:`) so script text is not scanned as YAML keys (a job id named `run` is still scanned)
-- Changed workflows: local `uses: ./path` references flag when that action’s `action.yml`/`action.yaml` changed in the PR, or **fail closed** when the manifest cannot be resolved at head
+- Changed workflows: local `uses: ./path` references are resolved from the **repository root**. They flag when that action’s `action.yml`/`action.yaml` changed in the PR, or **fail closed** when the manifest cannot be resolved at head. Paths ending in `.yml`/`.yaml` are treated as reusable workflow calls, not composite actions.
 
 Renames match **old or new** paths; **deletions** still flag guarded paths.
 
