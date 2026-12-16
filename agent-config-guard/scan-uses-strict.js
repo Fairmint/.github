@@ -29,6 +29,7 @@ function lineAtOffset(source, offset) {
  * @param {string} source
  */
 function nodeLine(node, source) {
+  if (node == null) return 1;
   return lineAtOffset(source, node.range?.[0]);
 }
 
@@ -66,35 +67,6 @@ function canonicalUsesKey(key, source) {
   if (slice === 'uses') return true;
   if (slice === '"uses"' || slice === "'uses'") return true;
   return false;
-}
-
-/**
- * Lines inside block literal/folded scalar bodies (content lines only).
- * @param {string} source
- * @returns {Set<number>} 0-based line indices to skip for raw-line scans
- */
-function blockScalarContentLineIndices(source) {
-  /** @type {Set<number>} */
-  const skip = new Set();
-  const lines = source.split('\n');
-  for (let i = 0; i < lines.length; i += 1) {
-    const m = lines[i].match(/^(\s*)([^#\s][^:]*?):\s*(\||>)([-+]?)(\d+)?\s*$/);
-    if (!m) continue;
-    const parentIndent = m[1].length;
-    let j = i + 1;
-    while (j < lines.length) {
-      const ln = lines[j];
-      if (ln.trim() === '') {
-        j += 1;
-        continue;
-      }
-      const indent = (ln.match(/^(\s*)/) ?? ['', ''])[1].length;
-      if (indent <= parentIndent) break;
-      skip.add(j);
-      j += 1;
-    }
-  }
-  return skip;
 }
 
 function isSingleLinePlainScalar(scalar, source) {
@@ -169,11 +141,6 @@ export function scanUsesStrict(content) {
     addFail(1, `${FAIL_CLOSED}: explicit YAML directive`);
   }
 
-  const rawComplexLine = scanRawExplicitYamlLines(source);
-  if (rawComplexLine > 0) {
-    addFail(rawComplexLine, `${FAIL_CLOSED}: explicit complex YAML key`);
-  }
-
   if (failures.length > 0) {
     return { hits: failures, confident: false };
   }
@@ -211,6 +178,10 @@ export function scanUsesStrict(content) {
     },
     Pair(_idx, pair) {
       const key = pair.key;
+      if (key == null) {
+        addFail(nodeLine(pair.value, source), `${FAIL_CLOSED}: non-scalar key`);
+        return;
+      }
       if (isAlias(key)) {
         addFail(nodeLine(key, source), `${FAIL_CLOSED}: alias key`);
         return;
@@ -270,37 +241,4 @@ export function scanUsesStrict(content) {
 
 export function normalizeWorkflowYamlNewlines(content) {
   return content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-}
-
-/**
- * Explicit `?` / bare `:` lines and flow explicit keys the parser may normalize.
- * @param {string} source
- * @returns {number} 1-based line or 0
- */
-function scanRawExplicitYamlLines(source) {
-  const lines = source.split('\n');
-  const skip = blockScalarContentLineIndices(source);
-  for (let i = 0; i < lines.length; i += 1) {
-    if (skip.has(i)) continue;
-    const line = lines[i];
-    const t = line.trim();
-    if (!t || t.startsWith('#')) continue;
-    let rest = t;
-    if (rest.startsWith('- ')) rest = rest.slice(2).trimStart();
-    else if (rest.startsWith('-')) rest = rest.slice(1).trimStart();
-    if (rest.startsWith('?') && (rest.length === 1 || /^\?\s/.test(rest))) {
-      return i + 1;
-    }
-    if (rest.startsWith(':') && (rest.length === 1 || /^:\s/.test(rest))) {
-      return i + 1;
-    }
-    const flowBody = rest.startsWith('{') || rest.startsWith('[') ? rest : '';
-    if (
-      flowBody
-      && (/\{\s*\?\s*\S/.test(flowBody) || /\[\s*\?\s*\S/.test(flowBody))
-    ) {
-      return i + 1;
-    }
-  }
-  return 0;
 }

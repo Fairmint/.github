@@ -277,8 +277,9 @@ describe('L2 missing patch without head content flags workflow', () => {
 });
 
 describe('L3 markdown path code spans', () => {
-  it('wraps paths with backticks in double-backtick code spans', () => {
+  it('wraps paths with backticks in padded fenced code spans', () => {
     const wrapped = markdownCodeSpan('we`ird.ts:1');
+    assert.equal(wrapped, '`` we`ird.ts:1 ``');
     const comment = formatFindingsForComment([
       { message: 'test', filename: 'we`ird.ts', line: 1 },
     ]);

@@ -83,8 +83,8 @@ export function markdownPathCodeSpan(text) {
   for (const m of inner.matchAll(/`+/g)) {
     maxRun = Math.max(maxRun, m[0].length);
   }
-  const fence = '`'.repeat(Math.max(1, maxRun + 1));
-  return `${fence}${inner}${fence}`;
+  const fence = '`'.repeat(Math.max(2, maxRun + 1));
+  return `${fence} ${inner} ${fence}`;
 }
 
 export function markdownCodeSpan(text) {
