@@ -342,6 +342,29 @@ function quotedYamlMappingKeysContainBackslash(trimmedLine) {
 }
 
 /**
+ * YAML explicit complex key/value (`?` / bare `:`) at line start on the raw trimmed line.
+ * @param {string} trimmedLine
+ */
+function rawLineExplicitComplexYamlFail(trimmedLine) {
+  let rest = trimmedLine;
+  if (rest.startsWith('- ')) {
+    rest = rest.slice(2);
+  } else if (rest.startsWith('-')) {
+    rest = rest.slice(1).trimStart();
+  }
+  rest = rest.trimStart();
+  if (rest.startsWith('?')) {
+    const after = rest.slice(1);
+    if (after === '' || /^\s/.test(after)) return true;
+  }
+  if (rest.startsWith(':')) {
+    const after = rest.slice(1);
+    if (after === '' || /^\s/.test(after)) return true;
+  }
+  return false;
+}
+
+/**
  * @param {string} trimmedLine
  * @param {number} openCurl
  * @param {number} openSquare
@@ -366,13 +389,13 @@ export function workflowLineYamlHardFail(trimmedLine, openCurl, openSquare) {
   if (/\b<<:\s/.test(trimmedLine)) {
     return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
   }
+  if (rawLineExplicitComplexYamlFail(trimmedLine)) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
+  }
 
   const strippedLine = stripQuotedScalars(
     stripGitHubExpressions(stripYamlLineComment(trimmedLine)),
   );
-  if (/(?:^|\s)\?\s+\S/.test(strippedLine)) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
-  }
   if (/(?:^|[\s,{\[])\*\w+\s*:/.test(strippedLine)) {
     return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
   }
