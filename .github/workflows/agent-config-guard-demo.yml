@@ -18,4 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # Checkout loads the local action bundle only; agent-config-guard still
+      # reads PR files exclusively via the REST API (no PR code execution).
+      - uses: actions/checkout@v4
       - uses: ./agent-config-guard
