@@ -11,6 +11,7 @@ import {
 export const OVERRIDE_LABEL = 'agent-config-reviewed';
 export const CHANGE_LABEL = 'agent-config-change';
 export const COMMENT_MARKER = '<!-- agent-config-guard -->';
+export const GUARD_BOT_LOGIN = 'github-actions[bot]';
 export const MAX_PR_FILES = 3000;
 
 /**
@@ -37,7 +38,7 @@ export function setOutput(name, value) {
   const file = process.env.GITHUB_OUTPUT;
   if (!file) return;
   const safe = String(value).replace(/\n/g, '%0A');
-  appendFileSync(file, `${name}=${safe}\n`);
+  appendFileSync(file, `${safe}\n`);
 }
 
 /**
@@ -46,6 +47,16 @@ export function setOutput(name, value) {
 export function writeStepSummary(markdown) {
   const file = process.env.GITHUB_STEP_SUMMARY;
   if (file) appendFileSync(file, `${markdown}\n`);
+}
+
+/**
+ * @param {string} text
+ */
+export function escapeMarkdownInline(text) {
+  return String(text)
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, '\\`')
+    .replace(/\r?\n/g, ' ');
 }
 
 /**
@@ -117,7 +128,6 @@ export async function collectFindings(files, ctx) {
     if (!isWorkflowOrCompositeActionFile(file.filename)) continue;
     if (file.status === 'removed') continue;
 
-    /** @type {import('./match.js').PrFile & { patch?: string }} */
     const wfOpts = {
       allowlistedOwners: ctx.allowlistedOwners,
       requireShaForAllowlisted: ctx.requireShaForAllowlisted,
@@ -133,14 +143,14 @@ export async function collectFindings(files, ctx) {
       ]);
       useFindings = flagUsesFromWorkflowFile(file, {
         ...wfOpts,
-        baseContent: baseContent ?? '',
-        headContent: headContent ?? '',
+        baseContent,
+        headContent,
       });
     }
 
     for (const u of useFindings) {
       findings.push({
-        message: `${u.file}:${u.line} → ${u.value} (${u.reason})`,
+        message: `${u.file}:${u.line} → ${escapeMarkdownInline(u.value)} (${u.reason})`,
         filename: u.file,
         line: u.line,
         value: u.value,
@@ -165,6 +175,60 @@ function dedupeFindings(findings) {
 }
 
 /**
+ * @param {object[]} timelineEvents
+ * @param {object} pr
+ */
+export function getLatestHeadActivityIso(timelineEvents, pr) {
+  /** @type {string | null} */
+  let latest = null;
+  for (const ev of timelineEvents) {
+    if (ev.event !== 'committed' && ev.event !== 'head_ref_force_pushed') continue;
+    const t = ev.created_at ?? ev.commit?.author?.date ?? ev.commit?.committer?.date;
+    if (typeof t === 'string' && (!latest || t > latest)) latest = t;
+  }
+  if (!latest && typeof pr.updated_at === 'string') latest = pr.updated_at;
+  return latest;
+}
+
+/**
+ * @param {object} labelEvent
+ * @param {string | null} headActivityIso
+ */
+export function isOverrideLabelFresh(labelEvent, headActivityIso) {
+  const labelAt = labelEvent.created_at;
+  if (!labelAt) return false;
+  if (!headActivityIso) return true;
+  return labelAt > headActivityIso;
+}
+
+/**
+ * @param {object[]} commits
+ * @param {string | undefined} prAuthorLogin
+ */
+export function collectContributorLoginsFromCommits(commits, prAuthorLogin) {
+  const set = new Set();
+  if (prAuthorLogin) set.add(prAuthorLogin);
+  for (const c of commits) {
+    const commit = c.commit ?? c;
+    const author = c.author?.login ?? commit.author?.name;
+    const committer = c.committer?.login ?? commit.committer?.name;
+    if (typeof author === 'string' && author) set.add(author);
+    if (typeof committer === 'string' && committer) set.add(committer);
+  }
+  return set;
+}
+
+/**
+ * @param {number} listedCount
+ * @param {number | undefined} changedFiles
+ */
+export function isPullFileListTruncated(listedCount, changedFiles) {
+  if (typeof changedFiles === 'number' && changedFiles > MAX_PR_FILES) return true;
+  if (typeof changedFiles === 'number' && listedCount < changedFiles) return true;
+  return false;
+}
+
+/**
  * @param {Finding[]} findings
  */
 export function formatFindingsForComment(findings) {
@@ -176,7 +240,11 @@ No agent-config or high-risk workflow changes detected in this PR.`;
   }
 
   const list = findings
-    .map((f) => `- \`${f.filename}\`${f.line ? `:${f.line}` : ''} — ${f.message}`)
+    .map((f) => {
+      const path = escapeMarkdownInline(f.filename ?? '?');
+      const line = f.line ? `:${f.line}` : '';
+      return `- \`${path}${line}\` — ${escapeMarkdownInline(f.message)}`;
+    })
     .join('\n');
 
   return `${COMMENT_MARKER}
@@ -194,19 +262,19 @@ ${list}
 - Large \`setup.js\` loaders (e.g. \`node .github/setup.js\`)
 - Unpinned or non-allowlisted \`uses:\` action references in workflows
 
-**Override:** A maintainer who is **not** the PR author must add the \`${OVERRIDE_LABEL}\` label after manual review. New commits invalidate an existing override.`;
+**Override:** A maintainer who did **not** author or commit on this PR must add the \`${OVERRIDE_LABEL}\` label **after** the latest commit. New commits invalidate an existing override.`;
 }
 
 /**
  * @param {{
  *   actorLogin: string,
- *   prAuthorLogin: string,
+ *   contributorLogins: Set<string>,
  *   role_name?: string,
  *   permission?: string,
  * }} perm
  */
 export function isValidOverridePermission(perm) {
-  if (perm.actorLogin === perm.prAuthorLogin) return false;
+  if (perm.contributorLogins.has(perm.actorLogin)) return false;
   const role = perm.role_name?.toLowerCase();
   if (role === 'admin' || role === 'maintain') return true;
   if (perm.permission === 'admin') return true;
@@ -224,11 +292,12 @@ export function getPullRequestFromEvent(event) {
 /**
  * @typedef {{
  *   listPullFiles: (owner: string, repo: string, pullNumber: number) => Promise<import('./match.js').PrFile[]>,
+ *   listPullCommits: (owner: string, repo: string, pullNumber: number) => Promise<object[]>,
  *   getBlobSize: (owner: string, repo: string, blobSha: string) => Promise<number | null>,
  *   getFileContent: (owner: string, repo: string, path: string, ref: string) => Promise<string | null>,
  *   listTimelineEvents: (owner: string, repo: string, issueNumber: number) => Promise<object[]>,
  *   getCollaboratorPermission: (owner: string, repo: string, username: string) => Promise<{ role_name?: string, permission?: string }>,
- *   listIssueComments: (owner: string, repo: string, issueNumber: number) => Promise<{ id: number, body?: string }[]>,
+ *   listIssueComments: (owner: string, repo: string, issueNumber: number) => Promise<{ id: number, body?: string, user?: { login?: string } }[]>,
  *   createIssueComment: (owner: string, repo: string, issueNumber: number, body: string) => Promise<void>,
  *   updateIssueComment: (owner: string, repo: string, commentId: number, body: string) => Promise<void>,
  *   listLabelsOnIssue: (owner: string, repo: string, issueNumber: number) => Promise<{ name: string }[]>,
@@ -260,6 +329,7 @@ export async function runGuard(options) {
   const prNumber = pr.number;
   const headSha = pr.head?.sha;
   const baseSha = pr.base?.sha;
+  const changedFiles = pr.changed_files;
 
   const extraPaths = parseCsvInput(inputs.extraPaths);
   const extraAllowlist = parseCsvInput(inputs.extraAllowlist);
@@ -274,8 +344,8 @@ export async function runGuard(options) {
     throw err;
   }
 
-  if (files.length > MAX_PR_FILES) {
-    const msg = `PR has more than ${MAX_PR_FILES} changed files; too large to verify safely.`;
+  if (isPullFileListTruncated(files.length, changedFiles)) {
+    const msg = `PR file list is incomplete or too large (listed ${files.length}, changed_files ${changedFiles ?? '?'}); cannot verify safely.`;
     coreError(msg);
     writeStepSummary(`### Agent config guard\n\n${msg}`);
     return { outcome: 'failed', findings: [], error: msg };
@@ -300,8 +370,13 @@ export async function runGuard(options) {
     try {
       await deps.removeLabelFromIssue(owner, repo, prNumber, OVERRIDE_LABEL);
     } catch (err) {
-      if (!isPermissionError(err)) coreWarning(`Could not remove stale ${OVERRIDE_LABEL} label: ${err.message}`);
-      else coreWarning(`Fork PR or insufficient permissions; could not remove stale ${OVERRIDE_LABEL} label.`);
+      if (!isPermissionError(err)) {
+        coreWarning(`Could not remove stale ${OVERRIDE_LABEL} label: ${err.message}`);
+      } else {
+        coreWarning(
+          `Fork PR or insufficient permissions; could not remove stale ${OVERRIDE_LABEL} label.`,
+        );
+      }
     }
   }
 
@@ -310,18 +385,23 @@ export async function runGuard(options) {
   const hasOverrideLabel = labelsOnIssue.some((l) => l.name === OVERRIDE_LABEL);
 
   let override = { valid: false };
-  if (findings.length > 0 && eventName !== 'synchronize' && hasOverrideLabel) {
-    override = await evaluateOverride(deps, owner, repo, pr, labelsOnIssue);
+  if (findings.length > 0 && hasOverrideLabel) {
+    override = await evaluateOverride(deps, owner, repo, pr);
   }
 
   const commentBody = formatFindingsForComment(findings);
   await safeUpsertComment(deps, owner, repo, prNumber, commentBody, findings.length === 0);
 
   if (findings.length > 0) {
-    await safeEnsureAndSetLabel(deps, owner, repo, prNumber, CHANGE_LABEL, 'd93f0b', 'PR touches agent auto-run or workflow action config');
-    if (hasChangeLabel === false) {
-      // label added above
-    }
+    await safeEnsureAndSetLabel(
+      deps,
+      owner,
+      repo,
+      prNumber,
+      CHANGE_LABEL,
+      'd93f0b',
+      'PR touches agent auto-run or workflow action config',
+    );
   } else {
     await safeRemoveLabel(deps, owner, repo, prNumber, CHANGE_LABEL);
   }
@@ -333,7 +413,7 @@ export async function runGuard(options) {
     summaryParts.push(
       `**Result:** pass with override — flagged ${findings.length} item(s).`,
       '',
-      `Override by \`${override.by}\` (${override.role ?? override.permission ?? 'maintainer'}).`,
+      `Override by \`${escapeMarkdownInline(override.by ?? '')}\` (${escapeMarkdownInline(override.role ?? override.permission ?? 'maintainer')}).`,
     );
   } else {
     summaryParts.push(
@@ -345,11 +425,16 @@ export async function runGuard(options) {
   if (findings.length > 0) {
     summaryParts.push('', '**Findings:**');
     for (const f of findings) {
-      summaryParts.push(`- ${f.filename ?? '?'} — ${f.message}`);
+      summaryParts.push(
+        `- ${escapeMarkdownInline(f.filename ?? '?')} — ${escapeMarkdownInline(f.message)}`,
+      );
     }
   }
-  if (eventName === 'synchronize' && findings.length > 0) {
-    summaryParts.push('', '_New commits cleared any previous override; maintainer must re-review._');
+  if (findings.length > 0 && hasOverrideLabel && !override.valid) {
+    summaryParts.push(
+      '',
+      '_Override label is stale or not from an eligible maintainer (must be after the latest push and not from a PR author/committer)._',
+    );
   }
   writeStepSummary(summaryParts.join('\n'));
 
@@ -361,9 +446,6 @@ export async function runGuard(options) {
   }
   if (override.valid) {
     return { outcome: 'pass_override', findings, override };
-  }
-  if (eventName === 'synchronize') {
-    return { outcome: 'fail_stale', findings };
   }
   return { outcome: 'fail', findings };
 }
@@ -394,9 +476,28 @@ export async function evaluateOverride(deps, owner, repo, pr) {
   }
   if (!latestLabel?.actor?.login) return { valid: false };
 
+  const headActivity = getLatestHeadActivityIso(events, pr);
+  if (!isOverrideLabelFresh(latestLabel, headActivity)) {
+    return { valid: false, reason: 'stale' };
+  }
+
+  let commits;
+  try {
+    commits = await deps.listPullCommits(owner, repo, pr.number);
+  } catch (err) {
+    coreWarning(`Could not list PR commits for override: ${err.message}`);
+    return { valid: false };
+  }
+
+  const contributorLogins = collectContributorLoginsFromCommits(
+    commits,
+    pr.user?.login,
+  );
+
   const actorLogin = latestLabel.actor.login;
-  const prAuthorLogin = pr.user?.login ?? '';
-  if (actorLogin === prAuthorLogin) return { valid: false, reason: 'author' };
+  if (contributorLogins.has(actorLogin)) {
+    return { valid: false, reason: 'contributor' };
+  }
 
   let perm;
   try {
@@ -408,7 +509,7 @@ export async function evaluateOverride(deps, owner, repo, pr) {
 
   const ok = isValidOverridePermission({
     actorLogin,
-    prAuthorLogin,
+    contributorLogins,
     role_name: perm.role_name,
     permission: perm.permission,
   });
@@ -420,6 +521,15 @@ export async function evaluateOverride(deps, owner, repo, pr) {
     role: perm.role_name,
     permission: perm.permission,
   };
+}
+
+/**
+ * @param {{ id: number, body?: string, user?: { login?: string } }} comment
+ */
+export function isGuardOwnedComment(comment) {
+  if (!comment.body?.includes(COMMENT_MARKER)) return false;
+  const login = comment.user?.login;
+  return login === GUARD_BOT_LOGIN || login === 'github-actions[bot]';
 }
 
 /**
@@ -451,7 +561,7 @@ async function safeListLabels(deps, owner, repo, issueNumber) {
 async function safeUpsertComment(deps, owner, repo, issueNumber, body, nothingFlagged) {
   try {
     const comments = await deps.listIssueComments(owner, repo, issueNumber);
-    const existing = comments.find((c) => c.body?.includes(COMMENT_MARKER));
+    const existing = comments.find((c) => isGuardOwnedComment(c));
     if (existing) {
       await deps.updateIssueComment(owner, repo, existing.id, body);
     } else if (!nothingFlagged) {

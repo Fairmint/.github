@@ -28,7 +28,7 @@ describe('guarded paths', () => {
       matchesGuardedPath('.github/workflows/agent-config-guard.yml').matched,
       true,
     );
-    assert.equal(matchesGuardedPath('src/.cursor/foo').matched, false);
+    assert.equal(matchesGuardedPath('pkg/.cursor/foo').matched, true);
     assert.equal(matchesGuardedPath('not-.cursorrules').matched, false);
   });
 
@@ -118,17 +118,17 @@ describe('uses: parsing', () => {
     assert.equal(reason, null);
   });
 
-  it('flags docker without sha256 digest', () => {
+  it('flags all docker image references', () => {
     const bad = analyzeUsesReference('docker://node:18', {
       allowlistedOwners: owners,
       requireShaForAllowlisted: false,
     });
     assert.ok(bad);
-    const ok = analyzeUsesReference(
-      'docker://node@sha256:abcdef0123456789abcdef0123456789abcdef01',
+    const digest = analyzeUsesReference(
+      `docker://node@sha256:${'a'.repeat(64)}`,
       { allowlistedOwners: owners, requireShaForAllowlisted: false },
     );
-    assert.equal(ok, null);
+    assert.ok(digest);
   });
 
   it('requires full SHA for allowlisted owners when configured', () => {

@@ -42,6 +42,7 @@ async function main() {
   const client = createGithubClient(token);
   const deps = {
     listPullFiles: client.listPullFiles.bind(client),
+    listPullCommits: client.listPullCommits.bind(client),
     getBlobSize: client.getBlobSize.bind(client),
     getFileContent: client.getFileContent.bind(client),
     listTimelineEvents: client.listTimelineEvents.bind(client),

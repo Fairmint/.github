@@ -10,12 +10,25 @@ import {
 } from '../run-guard.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
 
+function freshOverrideTimeline(actor = 'maintainer') {
+  return [
+    { event: 'committed', created_at: '2025-03-01T10:00:00Z' },
+    {
+      event: 'labeled',
+      label: { name: OVERRIDE_LABEL },
+      actor: { login: actor },
+      created_at: '2025-03-01T11:00:00Z',
+    },
+  ];
+}
+
 describe('override permission rules', () => {
-  it('rejects author self-label', () => {
+  it('rejects PR contributor self-label', () => {
+    const contributors = new Set(['alice']);
     assert.equal(
       isValidOverridePermission({
         actorLogin: 'alice',
-        prAuthorLogin: 'alice',
+        contributorLogins: contributors,
         role_name: 'admin',
       }),
       false,
@@ -26,7 +39,7 @@ describe('override permission rules', () => {
     assert.equal(
       isValidOverridePermission({
         actorLogin: 'bob',
-        prAuthorLogin: 'alice',
+        contributorLogins: new Set(['author']),
         role_name: 'write',
         permission: 'write',
       }),
@@ -38,7 +51,7 @@ describe('override permission rules', () => {
     assert.equal(
       isValidOverridePermission({
         actorLogin: 'bob',
-        prAuthorLogin: 'alice',
+        contributorLogins: new Set(['author']),
         role_name: 'maintain',
       }),
       true,
@@ -46,7 +59,7 @@ describe('override permission rules', () => {
     assert.equal(
       isValidOverridePermission({
         actorLogin: 'bob',
-        prAuthorLogin: 'alice',
+        contributorLogins: new Set(['author']),
         role_name: 'admin',
       }),
       true,
@@ -57,7 +70,7 @@ describe('override permission rules', () => {
     assert.equal(
       isValidOverridePermission({
         actorLogin: 'bob',
-        prAuthorLogin: 'alice',
+        contributorLogins: new Set(['author']),
         permission: 'admin',
       }),
       true,
@@ -68,12 +81,10 @@ describe('override permission rules', () => {
 describe('evaluateOverride', () => {
   const basePr = { number: 1, user: { login: 'author' } };
 
-  it('uses latest labeled timeline event', async () => {
+  it('uses latest labeled timeline event when fresh', async () => {
     const deps = {
-      listTimelineEvents: async () => [
-        { event: 'labeled', label: { name: OVERRIDE_LABEL }, actor: { login: 'maint' } },
-        { event: 'labeled', label: { name: 'other' }, actor: { login: 'x' } },
-      ],
+      listTimelineEvents: async () => freshOverrideTimeline('maint'),
+      listPullCommits: async () => [],
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
     };
     const result = await evaluateOverride(deps, 'o', 'r', basePr);
@@ -86,6 +97,7 @@ describe('runGuard integration with injected deps', () => {
   function makeDeps(overrides = {}) {
     return {
       listPullFiles: async () => [],
+      listPullCommits: async () => [],
       getBlobSize: async () => null,
       getFileContent: async () => null,
       listTimelineEvents: async () => [],
@@ -108,6 +120,7 @@ describe('runGuard integration with injected deps', () => {
       user: { login: 'author' },
       head: { sha: 'headsha' },
       base: { sha: 'basesha' },
+      changed_files: 0,
       labels: [],
     },
   };
@@ -136,6 +149,7 @@ describe('runGuard integration with injected deps', () => {
         { filename: '.cursor/environment.json', status: 'modified' },
       ],
     });
+    baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({
       event: baseEvent,
       eventName: 'opened',
@@ -153,15 +167,10 @@ describe('runGuard integration with injected deps', () => {
         { filename: '.cursor/environment.json', status: 'modified' },
       ],
       listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
-      listTimelineEvents: async () => [
-        {
-          event: 'labeled',
-          label: { name: OVERRIDE_LABEL },
-          actor: { login: 'maintainer' },
-        },
-      ],
+      listTimelineEvents: async () => freshOverrideTimeline('maintainer'),
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
     });
+    baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({
       event: baseEvent,
       eventName: 'labeled',
@@ -186,6 +195,7 @@ describe('runGuard integration with injected deps', () => {
         if (label === OVERRIDE_LABEL) removed = true;
       },
     });
+    baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({
       event: baseEvent,
       eventName: 'synchronize',
@@ -194,7 +204,7 @@ describe('runGuard integration with injected deps', () => {
       deps,
     });
     assert.equal(removed, true);
-    assert.equal(result.outcome, 'fail_stale');
+    assert.equal(result.outcome, 'fail');
   });
 
   it('collectFindings does not flag setup.js at or below 500 KB', async () => {

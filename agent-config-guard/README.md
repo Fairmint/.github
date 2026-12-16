@@ -19,7 +19,6 @@ permissions:
   issues: write
 concurrency:
   group: agent-config-guard-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 jobs:
   guard:
     name: agent-config-guard
@@ -30,6 +29,8 @@ jobs:
 ```
 
 Pin the action to a **full commit SHA** after merge and `v1` tag.
+
+Use a **concurrency group per PR** but do **not** set `cancel-in-progress: true`. If a `synchronize` run is cancelled before it finishes, an older `agent-config-reviewed` label can survive across new commits and incorrectly unblock the PR on the next `labeled`/`reopened` run. Staleness is enforced from the issue timeline (label must be newer than the latest commit), but avoiding cancelled runs removes a race the timeline check alone cannot fix when label removal never ran.
 
 ## Inputs
 
@@ -42,34 +43,40 @@ Pin the action to a **full commit SHA** after merge and `v1` tag.
 
 Built-in allowlisted owners (case-insensitive): `actions`, `github`, `aws-actions`, `Fairmint`.
 
+The `github-token` input exists because JavaScript actions do not always inherit the job’s `GITHUB_TOKEN` environment variable; the default `${{ github.token }}` passes the same workflow token through. **Callers do not need to set this input** unless you use a custom token (not recommended for standard guard workflows).
+
 ## What gets flagged
 
-Path rules live in `match.js` as `GUARDED_PATH_RULES` (prefixes + exact paths):
+Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insensitive** (relevant on macOS/Windows checkouts). Directory segments match **at any depth**:
 
-- `.claude/**`, `.gemini/**`, `.cursor/**`
-- Root `.cursorrules`, root `.mcp.json`
-- `.vscode/tasks.json`
-- `.github/setup.js` (always, any change)
+- `/.claude/`, `/.gemini/`, `/.cursor/` anywhere in the tree
+- `.cursorrules` and `.mcp.json` anywhere (basename match)
+- `.vscode/tasks.json` anywhere
+- `.github/setup.js` (repo root path only; always flagged on any change)
 - `.github/workflows/agent-config-guard.yml` (caller workflow)
-- Any **added/modified** `setup.js` elsewhere **larger than 500 KB** (size from Git blob metadata)
-- Workflow supply chain: under `.github/workflows/**` and `.github/actions/**/action.y{a,}ml`, new `uses:` lines on added patch lines—or, when GitHub omits the patch, new `uses:` values vs base/head file contents
+- `.github/actions/**/action.yml` and `action.yaml` (composite action definitions — any edit is flagged, not only `uses:`)
+- Any **added/modified/renamed/copied/changed** `setup.js` elsewhere **larger than 500 KB** (blob metadata)
+- Workflow supply chain: under `.github/workflows/**` and composite action YAML, **new** `uses:` references on added patch lines, or (when no patch) new values vs base/head — unparsable YAML or missing patch/contents **flags the file** (fail closed)
 
 `uses:` rules (summary):
 
 - Ignore local `./…` references
-- `docker://` must include `@sha256:` digest
-- Non-allowlisted owners are flagged even when SHA-pinned
+- **`docker://` references are never allowlisted** (digest-pinned or not); use GitHub Actions from approved owners instead
+- Non-allowlisted GitHub Action owners are flagged even when SHA-pinned
 - Allowlisted owners may use tags unless `require-sha-for-allowlisted` is set
+- Parser tolerates spacing/quotes around `uses`, values on the following line, and quoted `"uses"` keys
 
 Renames match **old or new** paths; **deletions** still flag guarded paths.
+
+Large PRs: if `pull_request.changed_files` exceeds the API list cap or listed files &lt; `changed_files`, the check **fails closed**.
 
 ## Behavior
 
 On each `pull_request` event:
 
-1. List changed files (paginated, max 3000 or fail).
-2. Write results to the **job summary**.
-3. Upsert a PR comment containing `<!-- agent-config-guard -->` with findings and review guidance. If nothing is flagged, update an existing comment to “no agent-config changes”; **do not** create a comment when none exists and the PR is clean.
+1. List changed files (paginated) and compare count to `changed_files` (fail if truncated).
+2. Write results to the **job summary** (paths escaped for Markdown).
+3. Upsert the sticky PR comment with marker `<!-- agent-config-guard -->` **only** when an existing comment was posted by `github-actions[bot]`. If nothing is flagged, update that comment to “no agent-config changes”; **do not** create a comment when none exists and the PR is clean.
 4. Apply label `agent-config-change` when flagged; remove when clean.
 5. **Pass** if nothing flagged; **pass** if flagged and a valid override exists; otherwise **fail**.
 
@@ -77,12 +84,13 @@ On each `pull_request` event:
 
 Label: `agent-config-reviewed`.
 
-Valid when the **latest** `labeled` timeline event for that label was created by someone who:
+Valid when the **latest** `labeled` timeline event for that label:
 
-- is **not** the PR author, and
+- has `created_at` **after** the latest `committed` / `head_ref_force_pushed` activity on the PR (so stale labels never revive after a push, even if label removal failed or a concurrent run was cancelled),
+- was added by someone who is **not** the PR author and did **not** author or commit any commit on the PR (`pulls.listCommits`), and
 - has `admin` or `maintain` on the repo (`repos.getCollaboratorPermissionLevel` → `role_name`), with fallback `permission === 'admin'` if `role_name` is absent.
 
-On `synchronize`, any override is **stale**: the action removes `agent-config-reviewed` (best effort) and fails until a maintainer re-reviews.
+On `synchronize`, the action still **tries** to remove `agent-config-reviewed` (best effort on forks), but validity does **not** depend on removal succeeding.
 
 ### Fork PRs
 

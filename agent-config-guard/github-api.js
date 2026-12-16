@@ -138,11 +138,36 @@ export function createGithubClient(token) {
      * @param {string} repo
      * @param {number} issueNumber
      */
+    async listPullCommits(owner, repo, pullNumber) {
+      /** @type {object[]} */
+      const all = [];
+      let page = 1;
+      while (true) {
+        const batch = await request(
+          `/repos/${owner}/${repo}/pulls/${pullNumber}/commits?per_page=100&page=${page}`,
+        );
+        if (!Array.isArray(batch) || batch.length === 0) break;
+        all.push(...batch);
+        if (batch.length < 100) break;
+        page += 1;
+      }
+      return all;
+    },
+
     async listIssueComments(owner, repo, issueNumber) {
-      const data = await request(
-        `/repos/${owner}/${repo}/issues/${issueNumber}/comments?per_page=100`,
-      );
-      return Array.isArray(data) ? data : [];
+      /** @type {object[]} */
+      const all = [];
+      let page = 1;
+      while (true) {
+        const batch = await request(
+          `/repos/${owner}/${repo}/issues/${issueNumber}/comments?per_page=100&page=${page}`,
+        );
+        if (!Array.isArray(batch) || batch.length === 0) break;
+        all.push(...batch);
+        if (batch.length < 100) break;
+        page += 1;
+      }
+      return all;
     },
 
     /**
@@ -179,10 +204,19 @@ export function createGithubClient(token) {
      * @param {number} issueNumber
      */
     async listLabelsOnIssue(owner, repo, issueNumber) {
-      const data = await request(
-        `/repos/${owner}/${repo}/issues/${issueNumber}/labels?per_page=100`,
-      );
-      return Array.isArray(data) ? data : [];
+      /** @type {object[]} */
+      const all = [];
+      let page = 1;
+      while (true) {
+        const batch = await request(
+          `/repos/${owner}/${repo}/issues/${issueNumber}/labels?per_page=100&page=${page}`,
+        );
+        if (!Array.isArray(batch) || batch.length === 0) break;
+        all.push(...batch);
+        if (batch.length < 100) break;
+        page += 1;
+      }
+      return all;
     },
 
     /**

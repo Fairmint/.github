@@ -1,19 +1,14 @@
 /** @typedef {{ filename: string, previous_filename?: string, status: string, patch?: string, sha?: string }} PrFile */
 
 /**
- * Paths and patterns that trigger agent-config-guard.
- * Prefix entries end with `/` and match any file under that directory.
- * Exact entries match only that path at repo root (or full path as given).
+ * Documented guarded path categories (matching is case-insensitive, many at any depth).
  */
 export const GUARDED_PATH_RULES = Object.freeze({
-  prefixes: ['.claude/', '.gemini/', '.cursor/'],
-  exact: [
-    '.cursorrules',
-    '.mcp.json',
-    '.vscode/tasks.json',
-    '.github/setup.js',
-    '.github/workflows/agent-config-guard.yml',
-  ],
+  segmentDirs: ['.claude/', '.gemini/', '.cursor/'],
+  segmentBasenames: ['.cursorrules', '.mcp.json'],
+  segmentFiles: ['.vscode/tasks.json'],
+  exactRepoRoot: ['.github/setup.js', '.github/workflows/agent-config-guard.yml'],
+  compositeActionPattern: /^\.github\/actions\/.+\/action\.ya?ml$/i,
 });
 
 export const ALLOWLISTED_ACTION_OWNERS = Object.freeze([
@@ -29,26 +24,62 @@ const WORKFLOW_PATH_RE = /^\.github\/workflows\/.+\.ya?ml$/i;
 const COMPOSITE_ACTION_PATH_RE = /^\.github\/actions\/.+\/action\.ya?ml$/i;
 
 /**
+ * @param {string} filename
+ */
+export function normalizeRepoPath(filename) {
+  return filename.replace(/\\/g, '/');
+}
+
+/**
  * @param {string} pattern
  * @param {string} filename
  */
 function simpleGlobMatch(pattern, filename) {
-  if (pattern === filename) return true;
-  if (pattern.endsWith('/**')) {
-    const prefix = pattern.slice(0, -3);
-    return filename === prefix.slice(0, -1) || filename.startsWith(prefix);
+  const normalized = normalizeRepoPath(filename);
+  const patternNorm = normalizeRepoPath(pattern);
+  if (patternNorm === normalized) return true;
+  if (patternNorm.endsWith('/**')) {
+    const prefix = patternNorm.slice(0, -3);
+    return normalized === prefix.slice(0, -1) || normalized.startsWith(prefix);
   }
-  if (pattern.endsWith('**')) {
-    return filename.startsWith(pattern.slice(0, -2));
+  if (patternNorm.endsWith('**')) {
+    return normalized.startsWith(patternNorm.slice(0, -2));
   }
-  if (pattern.includes('*')) {
-    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${escaped}$`).test(filename);
+  if (patternNorm.includes('*')) {
+    const escaped = patternNorm
+      .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`, 'i').test(normalized);
   }
-  if (pattern.endsWith('/')) {
-    return filename.startsWith(pattern);
+  if (patternNorm.endsWith('/')) {
+    return normalized.toLowerCase().startsWith(patternNorm.toLowerCase());
   }
   return false;
+}
+
+/**
+ * @param {string} path
+ * @param {string} segment
+ */
+function pathContainsSegmentDir(path, segment) {
+  const lower = path.toLowerCase();
+  const seg = segment.toLowerCase();
+  const bare = seg.endsWith('/') ? seg.slice(0, -1) : seg;
+  return (
+    lower === bare ||
+    lower.startsWith(`${seg}`) ||
+    lower.includes(`/${seg}`)
+  );
+}
+
+/**
+ * @param {string} path
+ * @param {string} basename
+ */
+function pathEndsWithBasename(path, basename) {
+  const lower = path.toLowerCase();
+  const base = basename.toLowerCase();
+  return lower === base || lower.endsWith(`/${base}`);
 }
 
 /**
@@ -56,16 +87,33 @@ function simpleGlobMatch(pattern, filename) {
  * @param {string[]} [extraPaths]
  */
 export function matchesGuardedPath(filename, extraPaths = []) {
-  const normalized = filename.replace(/\\/g, '/');
-  for (const prefix of GUARDED_PATH_RULES.prefixes) {
-    if (normalized.startsWith(prefix) || normalized === prefix.slice(0, -1)) {
-      return { matched: true, reason: `matches guarded path prefix \`${prefix}*\`` };
+  const normalized = normalizeRepoPath(filename);
+
+  for (const seg of GUARDED_PATH_RULES.segmentDirs) {
+    if (pathContainsSegmentDir(normalized, seg)) {
+      return { matched: true, reason: `matches guarded directory segment \`${seg}\` (any depth)` };
     }
   }
-  for (const exact of GUARDED_PATH_RULES.exact) {
-    if (normalized === exact) {
+  for (const base of GUARDED_PATH_RULES.segmentBasenames) {
+    if (pathEndsWithBasename(normalized, base)) {
+      return { matched: true, reason: `matches guarded file \`${base}\` (any depth)` };
+    }
+  }
+  for (const rel of GUARDED_PATH_RULES.segmentFiles) {
+    if (pathEndsWithBasename(normalized, rel)) {
+      return { matched: true, reason: `matches guarded file \`${rel}\` (any depth)` };
+    }
+  }
+  for (const exact of GUARDED_PATH_RULES.exactRepoRoot) {
+    if (normalized.toLowerCase() === exact.toLowerCase()) {
       return { matched: true, reason: `matches guarded path \`${exact}\`` };
     }
+  }
+  if (GUARDED_PATH_RULES.compositeActionPattern.test(normalized)) {
+    return {
+      matched: true,
+      reason: 'matches guarded composite action definition under `.github/actions/**/action.y{a,}ml`',
+    };
   }
   for (const pattern of extraPaths) {
     const trimmed = pattern.trim();
@@ -103,7 +151,7 @@ export function flagPathsFromFile(file, extraPaths = []) {
  * @param {string} filename
  */
 export function isWorkflowOrCompositeActionFile(filename) {
-  const n = filename.replace(/\\/g, '/');
+  const n = normalizeRepoPath(filename);
   return WORKFLOW_PATH_RE.test(n) || COMPOSITE_ACTION_PATH_RE.test(n);
 }
 
@@ -124,29 +172,124 @@ export function parseUsesValue(raw) {
 }
 
 /**
- * @param {string} content
- * @returns {{ line: number, value: string }[]}
+ * @param {string} trimmedLine line without leading list marker
+ * @returns {{ value: string | null, blockScalar: boolean } | null}
  */
-const USES_LINE_RE = /uses:\s*(.+?)\s*$/;
-
-export function extractUsesFromYamlContent(content) {
-  const hits = [];
-  const lines = content.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(USES_LINE_RE);
-    if (m) hits.push({ line: i + 1, value: parseUsesValue(m[1]) });
+function parseUsesKeyOnLine(trimmedLine) {
+  const patterns = [
+    /^-\s*(?:["']uses["']|uses)\s*:\s*(.*)$/i,
+    /^(?:["']uses["']|uses)\s*:\s*(.*)$/i,
+  ];
+  for (const re of patterns) {
+    const m = trimmedLine.match(re);
+    if (!m) continue;
+    const rest = m[1].trim();
+    if (rest === '' || rest === '|' || rest === '>' || rest === '-') {
+      return { value: null, blockScalar: true };
+    }
+    return { value: parseUsesValue(rest), blockScalar: false };
   }
-  return hits;
+  return null;
 }
 
 /**
- * Added-line `uses:` entries from a unified patch (new-file line numbers).
- * @param {string} patch
+ * @param {string} line raw line (no diff prefix)
+ * @returns {number}
  */
-export function extractUsesFromPatch(patch) {
+function lineIndent(line) {
+  const m = line.match(/^(\s*)/);
+  return m ? m[1].length : 0;
+}
+
+/**
+ * @typedef {{ line: number, value: string, parseIssue?: string }} UsesHit
+ */
+
+/**
+ * Scan workflow YAML text for `uses` references and parse issues.
+ * @param {string} content
+ * @returns {{ hits: UsesHit[], confident: boolean }}
+ */
+export function scanUsesInWorkflowContent(content) {
+  /** @type {UsesHit[]} */
   const hits = [];
-  if (!patch) return hits;
+  if (content == null) return { hits, confident: false };
+
+  const lines = content.split('\n');
+  /** @type {{ line: number, indent: number } | null} */
+  let pending = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    const body = trimmed.startsWith('-') ? trimmed : trimmed;
+    const keyHit = parseUsesKeyOnLine(body.startsWith('-') ? body : `- ${body}`) ??
+      parseUsesKeyOnLine(body);
+
+    if (keyHit) {
+      const lineNo = i + 1;
+      if (keyHit.blockScalar || keyHit.value === null) {
+        pending = { line: lineNo, indent: lineIndent(raw) };
+      } else if (!keyHit.value) {
+        hits.push({ line: lineNo, value: '', parseIssue: 'empty uses value' });
+        pending = null;
+      } else {
+        hits.push({ line: lineNo, value: keyHit.value });
+        pending = null;
+      }
+      continue;
+    }
+
+    if (pending) {
+      const indent = lineIndent(raw);
+      if (indent <= pending.indent && !trimmed.startsWith('-')) {
+        hits.push({
+          line: pending.line,
+          value: '',
+          parseIssue: 'uses key without parseable value',
+        });
+        pending = null;
+      } else {
+        const val = parseUsesValue(trimmed.replace(/^-\s*/, ''));
+        if (!val) {
+          hits.push({
+            line: pending.line,
+            value: '',
+            parseIssue: 'uses key without parseable value',
+          });
+        } else {
+          hits.push({ line: pending.line, value: val });
+        }
+        pending = null;
+      }
+    }
+  }
+  if (pending) {
+    hits.push({
+      line: pending.line,
+      value: '',
+      parseIssue: 'uses key without parseable value',
+    });
+  }
+
+  return { hits, confident: true };
+}
+
+/**
+ * @param {string} patch
+ * @returns {{ hits: UsesHit[], confident: boolean }}
+ */
+export function scanUsesInWorkflowPatch(patch) {
+  /** @type {UsesHit[]} */
+  const hits = [];
+  if (!patch) return { hits, confident: false };
+
   let newLine = 0;
+  /** @type {{ line: number, indent: number } | null} */
+  let pending = null;
+
   for (const line of patch.split('\n')) {
     if (line.startsWith('@@')) {
       const m = line.match(/\+(\d+)(?:,(\d+))?/);
@@ -157,26 +300,77 @@ export function extractUsesFromPatch(patch) {
     if (line.startsWith('+')) {
       newLine += 1;
       const body = line.slice(1);
-      const um = body.match(USES_LINE_RE);
-      if (um) hits.push({ line: newLine, value: parseUsesValue(um[1]) });
+      const trimmed = body.trimEnd();
+      if (!trimmed.trim() || trimmed.trim().startsWith('#')) continue;
+
+      const keyHit =
+        parseUsesKeyOnLine(trimmed.trim()) ??
+        parseUsesKeyOnLine(`- ${trimmed.trim()}`);
+
+      if (keyHit) {
+        if (keyHit.blockScalar || keyHit.value === null) {
+          pending = { line: newLine, indent: lineIndent(body) };
+        } else if (!keyHit.value) {
+          hits.push({ line: newLine, value: '', parseIssue: 'empty uses value' });
+          pending = null;
+        } else {
+          hits.push({ line: newLine, value: keyHit.value });
+          pending = null;
+        }
+        continue;
+      }
+
+      if (pending) {
+        const val = parseUsesValue(trimmed.trim().replace(/^-\s*/, ''));
+        if (!val) {
+          hits.push({
+            line: pending.line,
+            value: '',
+            parseIssue: 'uses key without parseable value',
+          });
+        } else {
+          hits.push({ line: pending.line, value: val });
+        }
+        pending = null;
+      }
     } else if (line.startsWith(' ')) {
       newLine += 1;
     }
   }
-  return hits;
+  if (pending) {
+    hits.push({
+      line: pending.line,
+      value: '',
+      parseIssue: 'uses key without parseable value',
+    });
+  }
+
+  return { hits, confident: true };
+}
+
+/** @deprecated use scanUsesInWorkflowContent */
+export function extractUsesFromYamlContent(content) {
+  return scanUsesInWorkflowContent(content).hits.filter((h) => !h.parseIssue);
+}
+
+/** @deprecated use scanUsesInWorkflowPatch */
+export function extractUsesFromPatch(patch) {
+  return scanUsesInWorkflowPatch(patch).hits.filter((h) => !h.parseIssue);
 }
 
 /**
- * `uses:` values present in head but not in base.
+ * Added-line `uses` entries in head but not in base (by value).
  * @param {string} baseContent
  * @param {string} headContent
  */
 export function diffNewUsesValues(baseContent, headContent) {
+  const baseScan = scanUsesInWorkflowContent(baseContent);
+  const headScan = scanUsesInWorkflowContent(headContent);
   const baseValues = new Set(
-    extractUsesFromYamlContent(baseContent).map((h) => h.value),
+    baseScan.hits.filter((h) => h.value && !h.parseIssue).map((h) => h.value),
   );
-  return extractUsesFromYamlContent(headContent).filter(
-    (h) => !baseValues.has(h.value),
+  return headScan.hits.filter(
+    (h) => (h.parseIssue || (h.value && !baseValues.has(h.value))),
   );
 }
 
@@ -186,14 +380,11 @@ export function diffNewUsesValues(baseContent, headContent) {
  * @returns {string | null} reason if flagged
  */
 export function analyzeUsesReference(value, opts) {
-  if (!value) return 'empty uses reference';
+  if (value == null || value === '') return 'empty uses reference';
   if (value.startsWith('./') || value.startsWith('../')) return null;
 
   if (value.startsWith('docker://')) {
-    if (!/@sha256:[a-f0-9]+$/i.test(value)) {
-      return 'docker image reference must be pinned with @sha256: digest';
-    }
-    return null;
+    return 'docker:// action references are not allowlisted (use GitHub Actions from approved owners instead)';
   }
 
   const at = value.lastIndexOf('@');
@@ -219,13 +410,36 @@ export function analyzeUsesReference(value, opts) {
 }
 
 /**
+ * @param {UsesHit} hit
+ * @param {object} opts
  * @param {string} filename
+ */
+function findingFromUsesHit(hit, opts, filename) {
+  if (hit.parseIssue) {
+    return {
+      file: filename,
+      line: hit.line,
+      value: hit.value || '(unparseable)',
+      reason: hit.parseIssue,
+    };
+  }
+  const reason = analyzeUsesReference(hit.value, opts);
+  if (!reason) return null;
+  return {
+    file: filename,
+    line: hit.line,
+    value: hit.value,
+    reason,
+  };
+}
+
+/**
  * @param {PrFile} file
  * @param {{
  *   allowlistedOwners: Set<string>,
  *   requireShaForAllowlisted: boolean,
- *   baseContent?: string,
- *   headContent?: string,
+ *   baseContent?: string | null,
+ *   headContent?: string | null,
  * }} opts
  * @returns {{ file: string, line: number, value: string, reason: string }[]}
  */
@@ -234,29 +448,56 @@ export function flagUsesFromWorkflowFile(file, opts) {
   if (!isWorkflowOrCompositeActionFile(file.filename)) return findings;
   if (file.status === 'removed') return findings;
 
-  let usesHits;
+  const refOpts = {
+    allowlistedOwners: opts.allowlistedOwners,
+    requireShaForAllowlisted: opts.requireShaForAllowlisted,
+  };
+
   if (file.patch) {
-    usesHits = extractUsesFromPatch(file.patch);
-  } else if (opts.headContent != null) {
-    const baseContent = opts.baseContent ?? '';
-    usesHits = diffNewUsesValues(baseContent, opts.headContent);
-  } else {
+    const scan = scanUsesInWorkflowPatch(file.patch);
+    if (!scan.confident) {
+      findings.push({
+        file: file.filename,
+        line: 0,
+        value: '',
+        reason: 'could not confidently parse workflow patch for uses: references',
+      });
+      return findings;
+    }
+    for (const hit of scan.hits) {
+      const f = findingFromUsesHit(hit, refOpts, file.filename);
+      if (f) findings.push(f);
+    }
     return findings;
   }
 
-  for (const hit of usesHits) {
-    const reason = analyzeUsesReference(hit.value, {
-      allowlistedOwners: opts.allowlistedOwners,
-      requireShaForAllowlisted: opts.requireShaForAllowlisted,
+  if (opts.headContent == null) {
+    findings.push({
+      file: file.filename,
+      line: 0,
+      value: '',
+      reason:
+        'workflow or action file changed without patch or readable head contents; cannot verify uses: references safely',
     });
-    if (reason) {
-      findings.push({
-        file: file.filename,
-        line: hit.line,
-        value: hit.value,
-        reason,
-      });
-    }
+    return findings;
+  }
+
+  const headScan = scanUsesInWorkflowContent(opts.headContent);
+  if (!headScan.confident) {
+    findings.push({
+      file: file.filename,
+      line: 0,
+      value: '',
+      reason: 'could not confidently parse workflow file for uses: references',
+    });
+    return findings;
+  }
+
+  const baseContent = opts.baseContent ?? '';
+  const newHits = diffNewUsesValues(baseContent, opts.headContent);
+  for (const hit of newHits) {
+    const f = findingFromUsesHit(hit, refOpts, file.filename);
+    if (f) findings.push(f);
   }
   return findings;
 }
@@ -266,10 +507,10 @@ export function flagUsesFromWorkflowFile(file, opts) {
  * @param {string} status
  */
 export function shouldMeasureSetupJsSize(filename, status) {
-  const base = filename.replace(/\\/g, '/').split('/').pop();
-  if (base !== 'setup.js') return false;
-  if (filename.replace(/\\/g, '/') === '.github/setup.js') return false;
-  return status === 'added' || status === 'modified';
+  const base = normalizeRepoPath(filename).split('/').pop();
+  if (base?.toLowerCase() !== 'setup.js') return false;
+  if (normalizeRepoPath(filename).toLowerCase() === '.github/setup.js') return false;
+  return ['added', 'modified', 'renamed', 'copied', 'changed'].includes(status);
 }
 
 /**
