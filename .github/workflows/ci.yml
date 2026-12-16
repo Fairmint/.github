@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   agent-config-guard-unit-tests:
     name: agent-config-guard unit tests

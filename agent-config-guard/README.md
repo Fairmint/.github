@@ -35,7 +35,7 @@ Pin the action to a **full commit SHA** after merge and `v1` tag.
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `github-token` | `${{ github.token }}` | Token for REST API calls (required for JavaScript action runtime; same as workflow `GITHUB_TOKEN`). |
+| `github-token` | `${{ github.token }}` | Token for GitHub REST API calls inside the action. |
 | `extra-allowlist` | `''` | Comma-separated GitHub Action **owners** added to the built-in allowlist. |
 | `extra-paths` | `''` | Comma-separated extra globs to guard (e.g. `vendor/**`). |
 | `require-sha-for-allowlisted` | `false` | When `true`, allowlisted owners must use a 40-character commit SHA. |
