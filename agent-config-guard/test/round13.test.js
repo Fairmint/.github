@@ -95,6 +95,10 @@ describe('round 13 — flow explicit uses', () => {
     assert.ok(hasHardFail(workflowSteps(`      - { ? uses: evil/act@v1 }`)));
   });
 
+  it('fail closed: {? uses: evil }', () => {
+    assert.ok(hasHardFail(workflowSteps(`      - {? uses: evil/act@v1 }`)));
+  });
+
   it('fail closed or flag: steps: [ ? uses: x ]', () => {
     const yaml = `on: push\njobs:\n  j:\n    steps: [ ? uses: evil/act@v1 ]\n`;
     assertFailClosedOrFlagged(yaml);
