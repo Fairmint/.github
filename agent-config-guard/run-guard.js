@@ -13,6 +13,7 @@ export const CHANGE_LABEL = 'agent-config-change';
 export const COMMENT_MARKER = '<!-- agent-config-guard -->';
 export const GUARD_BOT_LOGIN = 'github-actions[bot]';
 export const MAX_PR_FILES = 3000;
+export const WEB_FLOW_COMMITTER_LOGIN = 'web-flow';
 
 /**
  * @param {string} message
@@ -184,18 +185,53 @@ function dedupeFindings(findings) {
 /**
  * @param {object[]} commits
  * @param {string | undefined} prAuthorLogin
+ * @param {number | undefined} totalCommitsOnPullRequest `pull_request.commits`
+ * @returns {{ ok: true, contributorLogins: Set<string> } | { ok: false, reason: string }}
+ */
+export function verifyPullCommitsForOverride(
+  commits,
+  prAuthorLogin,
+  totalCommitsOnPullRequest,
+) {
+  if (
+    typeof totalCommitsOnPullRequest === 'number' &&
+    commits.length < totalCommitsOnPullRequest
+  ) {
+    return { ok: false, reason: 'commits_truncated' };
+  }
+
+  const contributorLogins = new Set();
+  if (prAuthorLogin) contributorLogins.add(prAuthorLogin);
+
+  for (const c of commits) {
+    const authorLogin = c.author?.login;
+    const committerLogin = c.committer?.login;
+
+    if (typeof authorLogin !== 'string' || !authorLogin) {
+      return { ok: false, reason: 'unlinked_author' };
+    }
+    if (typeof committerLogin !== 'string' || !committerLogin) {
+      return { ok: false, reason: 'unlinked_committer' };
+    }
+
+    contributorLogins.add(authorLogin);
+    if (committerLogin !== WEB_FLOW_COMMITTER_LOGIN) {
+      contributorLogins.add(committerLogin);
+    }
+  }
+
+  return { ok: true, contributorLogins };
+}
+
+/**
+ * @param {object[]} commits
+ * @param {string | undefined} prAuthorLogin
+ * @deprecated Use {@link verifyPullCommitsForOverride}; assumes commits are already verified.
  */
 export function collectContributorLoginsFromCommits(commits, prAuthorLogin) {
-  const set = new Set();
-  if (prAuthorLogin) set.add(prAuthorLogin);
-  for (const c of commits) {
-    const commit = c.commit ?? c;
-    const author = c.author?.login ?? commit.author?.name;
-    const committer = c.committer?.login ?? commit.committer?.name;
-    if (typeof author === 'string' && author) set.add(author);
-    if (typeof committer === 'string' && committer) set.add(committer);
-  }
-  return set;
+  const verified = verifyPullCommitsForOverride(commits, prAuthorLogin, commits.length);
+  if (!verified.ok) return new Set(prAuthorLogin ? [prAuthorLogin] : []);
+  return verified.contributorLogins;
 }
 
 /**
@@ -483,10 +519,15 @@ export async function validateOverrideActor(deps, owner, repo, pr, actorLogin) {
     return { valid: false, reason: 'commits' };
   }
 
-  const contributorLogins = collectContributorLoginsFromCommits(
+  const commitCheck = verifyPullCommitsForOverride(
     commits,
     pr.user?.login,
+    pr.commits,
   );
+  if (!commitCheck.ok) {
+    return { valid: false, reason: commitCheck.reason };
+  }
+  const contributorLogins = commitCheck.contributorLogins;
 
   if (contributorLogins.has(actorLogin)) {
     return { valid: false, reason: 'contributor' };

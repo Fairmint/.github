@@ -10,7 +10,7 @@ import {
 import {
   CHANGE_LABEL,
   OVERRIDE_LABEL,
-  collectContributorLoginsFromCommits,
+  verifyPullCommitsForOverride,
   formatFindingsForComment,
   isGuardOwnedComment,
   isPullFileListTruncated,
@@ -180,10 +180,13 @@ describe('M4 docker references are never allowlisted', () => {
 
 describe('M5 self-approval includes committers not only PR author', () => {
   it('rejects override from a maintainer who committed on the PR', () => {
-    const contributors = collectContributorLoginsFromCommits(
-      [{ author: { login: 'maint' }, committer: { login: 'maint' }, commit: {} }],
+    const verified = verifyPullCommitsForOverride(
+      [{ author: { login: 'maint' }, committer: { login: 'maint' } }],
       'author',
+      1,
     );
+    assert.equal(verified.ok, true);
+    const contributors = verified.contributorLogins;
     assert.equal(
       isValidOverridePermission({
         actorLogin: 'maint',

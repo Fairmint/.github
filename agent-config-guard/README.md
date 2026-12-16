@@ -81,7 +81,7 @@ On each `pull_request` event:
 
 Label: `agent-config-reviewed`. The sticky PR comment is **display only**; override decisions never read comment text.
 
-**On `pull_request` / `labeled`:** override is valid in that run when `sender` is eligible (not the PR author or a PR committer; `admin` or `maintain`), and a re-fetched pull request still has the same `head.sha` as the event.
+**On `pull_request` / `labeled`:** override is valid in that run when `sender` is eligible (not the PR author or a PR committer; `admin` or `maintain`), and a re-fetched pull request still has the same `head.sha` as the event. Self-approval checks require every listed PR commit to have linked `author.login` and `committer.login` values (no git name/email fallback); `web-flow` is the only special-cased committer. If the commits API returns fewer commits than `pull_request.commits`, override is invalid.
 
 **On all other events** (for example `synchronize`, `reopened`): override is valid only when the label is present, the **latest** timeline `labeled` event for that label is from an eligible actor, and that event’s `created_at` is **strictly after** “head activity” for the current `head.sha`:
 

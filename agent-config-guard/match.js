@@ -37,10 +37,12 @@ export function normalizeRepoPath(filename) {
 function simpleGlobMatch(pattern, filename) {
   const normalized = normalizeRepoPath(filename);
   const patternNorm = normalizeRepoPath(pattern);
-  if (patternNorm === normalized) return true;
+  if (patternNorm.toLowerCase() === normalized.toLowerCase()) return true;
   if (patternNorm.endsWith('/**')) {
-    const prefix = patternNorm.slice(0, -3);
-    return normalized === prefix.slice(0, -1) || normalized.startsWith(prefix);
+    const prefixLower = patternNorm.slice(0, -3).toLowerCase();
+    const pathLower = normalized.toLowerCase();
+    const dir = prefixLower.endsWith('/') ? prefixLower.slice(0, -1) : prefixLower;
+    return pathLower === dir || pathLower.startsWith(`${dir}/`);
   }
   if (patternNorm.endsWith('**')) {
     return normalized.startsWith(patternNorm.slice(0, -2));
