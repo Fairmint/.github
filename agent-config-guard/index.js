@@ -13,7 +13,9 @@ function readBooleanInput(name, defaultValue) {
 }
 
 async function main() {
-  const token = process.env.GITHUB_TOKEN;
+  const token =
+    process.env.INPUT_GITHUB_TOKEN ||
+    process.env.GITHUB_TOKEN;
   if (!token) {
     coreError('GITHUB_TOKEN is required');
     process.exitCode = 1;

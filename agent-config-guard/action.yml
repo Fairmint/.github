@@ -5,6 +5,10 @@ description: >-
   Uses the GitHub REST API only (no checkout of PR code).
 
 inputs:
+  github-token:
+    description: Token for GitHub REST API calls (defaults to the workflow token).
+    required: false
+    default: ${{ github.token }}
   extra-allowlist:
     description: >-
       Comma-separated GitHub Action owners (orgs/users) to treat like the built-in allowlist.
