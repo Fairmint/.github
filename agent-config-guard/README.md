@@ -86,13 +86,13 @@ Label: `agent-config-reviewed`. The sticky PR comment is **display only**; overr
 **On all other events** (for example `synchronize`, `reopened`): override is valid only when the label is present, the **latest** timeline `labeled` event for that label is from an eligible actor, and that event’s `created_at` is **strictly after** “head activity” for the current `head.sha`:
 
 - Earliest GitHub Actions `pull_request` workflow run for **this PR number**, head SHA, and **this guard workflow** (the run’s `workflow_id` is read from `GET /repos/{owner}/{repo}/actions/runs/{GITHUB_RUN_ID}` at job start; missing or failed lookup → override fails closed).
-- Compared against the **later** of that run’s `created_at` and the latest timeline `head_ref_force_pushed` `created_at` for the PR.
+- Compared against the **latest** of: that run’s `created_at`, the newest timeline `head_ref_force_pushed` `created_at`, and the newest timeline `reopened` `created_at` (so a maintainer label on an old head before close/reopen cannot outrun a reopen on the current head).
 
 Missing timeline, PR-scoped runs, or permissions data → **fail closed**.
 
 On `pull_request` **`synchronize`** and **`reopened`**, the action clears a stale `agent-config-reviewed` label: it **lists** issue labels first and calls **DELETE only when the label is present**. A **404** from DELETE is treated as success (already removed). **403**, **5xx**, or other errors when the label was present **fail the job**. A clean PR with no override label does not call DELETE and does not fail.
 
-`head_ref_force_pushed` timeline events **must** include `created_at`; otherwise override validation **fails closed**.
+Timeline `head_ref_force_pushed` and `reopened` events **must** include `created_at`; otherwise override validation **fails closed**.
 
 ### Fork PRs
 

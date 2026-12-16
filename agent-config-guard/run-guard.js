@@ -538,19 +538,36 @@ export function findLatestOverrideLabelEvent(events) {
 
 /**
  * @param {object[]} events
+ * @param {string} eventType
  * @returns {{ ok: true, latest: string | null } | { ok: false }}
  */
-export function headRefForcePushTimelineFloor(events) {
+export function timelineEventLatestCreatedAt(events, eventType) {
   /** @type {string | null} */
   let latest = null;
   for (const ev of events) {
-    if (ev.event !== 'head_ref_force_pushed') continue;
+    if (ev.event !== eventType) continue;
     if (typeof ev.created_at !== 'string' || ev.created_at.length === 0) {
       return { ok: false };
     }
     if (!latest || ev.created_at > latest) latest = ev.created_at;
   }
   return { ok: true, latest };
+}
+
+/**
+ * @param {object[]} events
+ * @returns {{ ok: true, latest: string | null } | { ok: false }}
+ */
+export function headRefForcePushTimelineFloor(events) {
+  return timelineEventLatestCreatedAt(events, 'head_ref_force_pushed');
+}
+
+/**
+ * @param {object[]} events
+ * @returns {{ ok: true, latest: string | null } | { ok: false }}
+ */
+export function reopenedTimelineFloor(events) {
+  return timelineEventLatestCreatedAt(events, 'reopened');
 }
 
 /**
@@ -564,13 +581,14 @@ export function findLatestHeadRefForcePushedCreatedAt(events) {
 
 /**
  * @param {string} earliestRunCreatedAt
- * @param {string | null | undefined} forcePushedCreatedAt
+ * @param {...(string | null | undefined)} otherIsoTimestamps
  */
-export function computeHeadActivityFloor(earliestRunCreatedAt, forcePushedCreatedAt) {
-  if (!forcePushedCreatedAt) return earliestRunCreatedAt;
-  return earliestRunCreatedAt > forcePushedCreatedAt
-    ? earliestRunCreatedAt
-    : forcePushedCreatedAt;
+export function computeHeadActivityFloor(earliestRunCreatedAt, ...otherIsoTimestamps) {
+  let floor = earliestRunCreatedAt;
+  for (const iso of otherIsoTimestamps) {
+    if (iso && iso > floor) floor = iso;
+  }
+  return floor;
 }
 
 /**
@@ -674,7 +692,16 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
     return { valid: false, reason: 'force_push_timeline' };
   }
 
-  const headFirstSeen = computeHeadActivityFloor(earliestRun, forcePushFloor.latest);
+  const reopenedFloor = reopenedTimelineFloor(events);
+  if (!reopenedFloor.ok) {
+    return { valid: false, reason: 'reopened_timeline' };
+  }
+
+  const headFirstSeen = computeHeadActivityFloor(
+    earliestRun,
+    forcePushFloor.latest,
+    reopenedFloor.latest,
+  );
 
   if (!isIsoAfter(labelAt, headFirstSeen)) {
     return { valid: false, reason: 'stale' };

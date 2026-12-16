@@ -11,7 +11,9 @@ import {
   evaluateOverride,
   findLatestHeadRefForcePushedCreatedAt,
   headRefForcePushTimelineFloor,
+  reopenedTimelineFloor,
   runGuard,
+  timelineEventLatestCreatedAt,
   tryClearStaleOverrideLabel,
 } from '../run-guard.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
@@ -24,6 +26,8 @@ const EARLY_RUN = '2026-12-16T10:00:00Z';
 const HEAD_PUSH_SEEN = '2026-12-16T18:00:00Z';
 const LABEL_AFTER = '2026-12-16T19:00:00Z';
 const FORCE_PUSH = '2026-12-16T20:00:00Z';
+const REOPEN_AT = '2026-12-16T21:00:00Z';
+const LABEL_BEFORE_REOPEN = '2026-12-16T20:30:00Z';
 const GUARD_WORKFLOW_ID = 456942493;
 const OTHER_WORKFLOW_ID = 999001;
 
@@ -128,10 +132,14 @@ describe('override head activity floor (round5 G2)', () => {
     };
   }
 
-  it('computeHeadActivityFloor uses later of run and force-push', () => {
+  it('computeHeadActivityFloor uses latest of run, force-push, and reopen', () => {
     assert.equal(
       computeHeadActivityFloor(EARLY_RUN, FORCE_PUSH),
       FORCE_PUSH,
+    );
+    assert.equal(
+      computeHeadActivityFloor(EARLY_RUN, FORCE_PUSH, REOPEN_AT),
+      REOPEN_AT,
     );
     assert.equal(
       computeHeadActivityFloor(HEAD_PUSH_SEEN, '2026-12-16T12:00:00Z'),
@@ -175,6 +183,67 @@ describe('override head activity floor (round5 G2)', () => {
     );
     assert.equal(result.valid, false);
     assert.equal(result.reason, 'stale');
+  });
+
+  it('label older than latest reopen is stale after close/reopen race', async () => {
+    const result = await evaluateOverride(
+      deps(
+        [
+          {
+            event: 'labeled',
+            label: { name: OVERRIDE_LABEL },
+            actor: { login: 'maint' },
+            created_at: LABEL_BEFORE_REOPEN,
+          },
+          { event: 'reopened', created_at: REOPEN_AT },
+        ],
+        EARLY_RUN,
+      ),
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'labeled',
+        eventLabelName: 'agent-config-change',
+        repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
+      },
+    );
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'stale');
+  });
+
+  it('label newer than latest reopen is valid when run floor is earlier', async () => {
+    const result = await evaluateOverride(
+      deps(
+        [
+          { event: 'reopened', created_at: HEAD_PUSH_SEEN },
+          {
+            event: 'labeled',
+            label: { name: OVERRIDE_LABEL },
+            actor: { login: 'maint' },
+            created_at: LABEL_AFTER,
+          },
+        ],
+        EARLY_RUN,
+      ),
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'labeled',
+        eventLabelName: 'other-label',
+        repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
+      },
+    );
+    assert.equal(result.valid, true);
   });
 
   it('pre-seeding: no pull_request run for this PR fails closed', async () => {
@@ -444,6 +513,68 @@ describe('override label cleanup on synchronize and reopened', () => {
     });
     assert.equal(removed, true);
     assert.equal(result.outcome, 'pass');
+  });
+});
+
+describe('reopened timeline in head activity floor', () => {
+  it('reopened event without created_at fails closed', () => {
+    const floor = reopenedTimelineFloor([{ event: 'reopened' }]);
+    assert.equal(floor.ok, false);
+  });
+
+  it('evaluateOverride rejects when reopened event lacks created_at', async () => {
+    const repo = { owner: { login: 'o' }, name: 'r', full_name: 'o/r' };
+    const pr = {
+      number: 1,
+      user: { login: 'author' },
+      head: { sha: HEAD, repo: { full_name: 'o/r' } },
+    };
+    const result = await evaluateOverride(
+      {
+        listPullCommits: async () => [],
+        getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
+        listTimelineEvents: async () => [
+          {
+            event: 'labeled',
+            label: { name: OVERRIDE_LABEL },
+            actor: { login: 'maint' },
+            created_at: LABEL_AFTER,
+          },
+          { event: 'reopened' },
+        ],
+        getPullRequest: async () => ({ head: { sha: HEAD } }),
+        getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+        listIssueComments: async () => [],
+      },
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'synchronize',
+        repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
+      },
+    );
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'reopened_timeline');
+  });
+
+  it('timelineEventLatestCreatedAt reads GitHub reopened shape', () => {
+    const at = timelineEventLatestCreatedAt(
+      [
+        {
+          event: 'reopened',
+          created_at: REOPEN_AT,
+          actor: { login: 'author' },
+        },
+      ],
+      'reopened',
+    );
+    assert.equal(at.ok, true);
+    assert.equal(at.latest, REOPEN_AT);
   });
 });
 
