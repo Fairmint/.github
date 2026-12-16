@@ -235,13 +235,18 @@ export function parseUsesValue(raw) {
   return v;
 }
 
+const BLOCK_SCALAR_HEADER_RE = /^(\||>)(?:[-+0-9]+)?$/;
+
 /**
- * Step `run:` block scalars (`run: |` / `run: >` with optional chomping/indent). Never bare `run:`.
+ * Any mapping `key: |` / `key: >` block scalar header (not bare `run:`).
  * @param {string} trimmedLine
  */
-function isRunBlockScalarStart(trimmedLine) {
+function isBlockScalarStart(trimmedLine) {
   if (/^\s*run\s*:\s*$/i.test(trimmedLine)) return false;
-  return /^\s*run\s*:\s*(\||>)[-+0-9]*\s*(?:#.*)?$/i.test(trimmedLine);
+  const m = trimmedLine.match(/^(.+?)\s*:\s*(.*)$/);
+  if (!m) return false;
+  const valueWithoutComment = m[2].replace(/\s*#.*$/, '').trim();
+  return BLOCK_SCALAR_HEADER_RE.test(valueWithoutComment);
 }
 
 export const YAML_HARD_FAIL_PARSE_ISSUE =
@@ -358,22 +363,24 @@ export function workflowLineYamlHardFail(trimmedLine, openCurl, openSquare) {
   if (quotedYamlMappingKeysContainBackslash(trimmedLine)) {
     return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
   }
-  if (/(?:^|\s)\?\s+\S/.test(trimmedLine)) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
-  }
   if (/\b<<:\s/.test(trimmedLine)) {
     return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
   }
-  if (/(?:^|[\s,{\[])\*\w+\s*:/.test(trimmedLine)) {
+
+  const strippedLine = stripQuotedScalars(
+    stripGitHubExpressions(stripYamlLineComment(trimmedLine)),
+  );
+  if (/(?:^|\s)\?\s+\S/.test(strippedLine)) {
     return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
   }
-  if (/:\s*\*\w+/.test(trimmedLine)) {
+  if (/(?:^|[\s,{\[])\*\w+\s*:/.test(strippedLine)) {
+    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
+  }
+  if (/:\s*\*\w+/.test(strippedLine)) {
     return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
   }
 
-  const forBrackets = stripQuotedScalars(
-    stripGitHubExpressions(stripYamlLineComment(trimmedLine)),
-  );
+  const forBrackets = strippedLine;
   let curl = openCurl;
   let square = openSquare;
   for (const ch of forBrackets) {
@@ -530,14 +537,9 @@ function lineIndent(line) {
   return m ? m[1].length : 0;
 }
 
-/**
- * Column of the `run` key (block content must be indented past this).
- * @param {string} line
- */
-function runKeyColumn(line) {
-  const idx = line.search(/\brun\s*:/i);
-  if (idx >= 0) return idx;
-  return lineIndent(line);
+/** @param {string} rawLine */
+function blockScalarBoundaryIndent(rawLine) {
+  return lineIndent(rawLine);
 }
 
 /**
@@ -564,8 +566,8 @@ export function scanUsesInWorkflowContent(content) {
   const lines = normalizeWorkflowYamlNewlines(content).split('\n');
   /** @type {{ line: number, indent: number } | null} */
   let pending = null;
-  /** @type {{ indent: number } | null} */
-  let runBlock = null;
+  /** @type {{ keyLineIndent: number } | null} */
+  let blockScalar = null;
   let flowCurl = 0;
   let flowSquare = 0;
 
@@ -574,14 +576,14 @@ export function scanUsesInWorkflowContent(content) {
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
-    if (runBlock) {
+    if (blockScalar) {
       if (!trimmed) continue;
-      if (lineIndent(raw) <= runBlock.indent) runBlock = null;
+      if (lineIndent(raw) <= blockScalar.keyLineIndent) blockScalar = null;
       else continue;
     }
 
-    if (isRunBlockScalarStart(trimmed)) {
-      runBlock = { indent: runKeyColumn(raw) };
+    if (isBlockScalarStart(trimmed)) {
+      blockScalar = { keyLineIndent: blockScalarBoundaryIndent(raw) };
       continue;
     }
 
@@ -679,8 +681,8 @@ export function scanUsesInWorkflowPatch(patch) {
   let newLine = 0;
   /** @type {{ line: number, indent: number } | null} */
   let pending = null;
-  /** @type {{ indent: number } | null} */
-  let runBlock = null;
+  /** @type {{ keyLineIndent: number } | null} */
+  let blockScalar = null;
   let flowCurl = 0;
   let flowSquare = 0;
 
@@ -698,14 +700,14 @@ export function scanUsesInWorkflowPatch(patch) {
       const trimmed = trimmedBody.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
 
-      if (runBlock) {
+      if (blockScalar) {
         if (!trimmed) continue;
-        if (lineIndent(body) <= runBlock.indent) runBlock = null;
+        if (lineIndent(body) <= blockScalar.keyLineIndent) blockScalar = null;
         else continue;
       }
 
-      if (isRunBlockScalarStart(trimmed)) {
-        runBlock = { indent: runKeyColumn(body) };
+      if (isBlockScalarStart(trimmed)) {
+        blockScalar = { keyLineIndent: blockScalarBoundaryIndent(body) };
         continue;
       }
 
