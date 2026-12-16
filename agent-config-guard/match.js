@@ -175,6 +175,34 @@ export function parseUsesValue(raw) {
  * @param {string} trimmedLine line without leading list marker
  * @returns {{ value: string | null, blockScalar: boolean } | null}
  */
+/**
+ * @param {string} trimmedLine
+ */
+function isRunBlockScalarStart(trimmedLine) {
+  return (
+    /^(?:-\s*)?run\s*:\s*(\||>)\s*$/i.test(trimmedLine) ||
+    /^(?:-\s*)?run\s*:\s*$/i.test(trimmedLine)
+  );
+}
+
+/**
+ * @param {string} line
+ * @returns {{ values: string[] } | { parseIssue: string } | null}
+ */
+function parseFlowMappingUses(line) {
+  if (!line.includes('{') || !/(?:["']uses["']|uses)\s*:/i.test(line)) return null;
+  const re = /(?:["']uses["']|uses)\s*:\s*([^,}\n]+)/gi;
+  /** @type {string[]} */
+  const values = [];
+  let m;
+  while ((m = re.exec(line)) !== null) {
+    const v = parseUsesValue(m[1]);
+    if (v) values.push(v);
+  }
+  if (values.length > 0) return { values };
+  return { parseIssue: 'flow mapping with uses could not be parsed confidently' };
+}
+
 function parseUsesKeyOnLine(trimmedLine) {
   const patterns = [
     /^-\s*(?:["']uses["']|uses)\s*:\s*(.*)$/i,
@@ -218,18 +246,31 @@ export function scanUsesInWorkflowContent(content) {
   const lines = content.split('\n');
   /** @type {{ line: number, indent: number } | null} */
   let pending = null;
+  /** @type {{ indent: number } | null} */
+  let runBlock = null;
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
-    const body = trimmed.startsWith('-') ? trimmed : trimmed;
-    const keyHit = parseUsesKeyOnLine(body.startsWith('-') ? body : `- ${body}`) ??
-      parseUsesKeyOnLine(body);
+    if (runBlock) {
+      if (!trimmed) continue;
+      if (lineIndent(raw) <= runBlock.indent) runBlock = null;
+      else continue;
+    }
+
+    if (isRunBlockScalarStart(trimmed)) {
+      runBlock = { indent: lineIndent(raw) };
+      continue;
+    }
+
+    const lineNo = i + 1;
+    const keyHit =
+      parseUsesKeyOnLine(trimmed.startsWith('-') ? trimmed : `- ${trimmed}`) ??
+      parseUsesKeyOnLine(trimmed);
 
     if (keyHit) {
-      const lineNo = i + 1;
       if (keyHit.blockScalar || keyHit.value === null) {
         pending = { line: lineNo, indent: lineIndent(raw) };
       } else if (!keyHit.value) {
@@ -239,6 +280,17 @@ export function scanUsesInWorkflowContent(content) {
         hits.push({ line: lineNo, value: keyHit.value });
         pending = null;
       }
+      continue;
+    }
+
+    const flow = parseFlowMappingUses(trimmed);
+    if (flow) {
+      if ('parseIssue' in flow) {
+        hits.push({ line: lineNo, value: '', parseIssue: flow.parseIssue });
+      } else {
+        for (const v of flow.values) hits.push({ line: lineNo, value: v });
+      }
+      pending = null;
       continue;
     }
 
@@ -289,6 +341,8 @@ export function scanUsesInWorkflowPatch(patch) {
   let newLine = 0;
   /** @type {{ line: number, indent: number } | null} */
   let pending = null;
+  /** @type {{ indent: number } | null} */
+  let runBlock = null;
 
   for (const line of patch.split('\n')) {
     if (line.startsWith('@@')) {
@@ -300,12 +354,24 @@ export function scanUsesInWorkflowPatch(patch) {
     if (line.startsWith('+')) {
       newLine += 1;
       const body = line.slice(1);
-      const trimmed = body.trimEnd();
-      if (!trimmed.trim() || trimmed.trim().startsWith('#')) continue;
+      const trimmedBody = body.trimEnd();
+      const trimmed = trimmedBody.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+
+      if (runBlock) {
+        if (!trimmed) continue;
+        if (lineIndent(body) <= runBlock.indent) runBlock = null;
+        else continue;
+      }
+
+      if (isRunBlockScalarStart(trimmed)) {
+        runBlock = { indent: lineIndent(body) };
+        continue;
+      }
 
       const keyHit =
-        parseUsesKeyOnLine(trimmed.trim()) ??
-        parseUsesKeyOnLine(`- ${trimmed.trim()}`);
+        parseUsesKeyOnLine(trimmed) ??
+        parseUsesKeyOnLine(`- ${trimmed}`);
 
       if (keyHit) {
         if (keyHit.blockScalar || keyHit.value === null) {
@@ -320,8 +386,19 @@ export function scanUsesInWorkflowPatch(patch) {
         continue;
       }
 
+      const flow = parseFlowMappingUses(trimmed);
+      if (flow) {
+        if ('parseIssue' in flow) {
+          hits.push({ line: newLine, value: '', parseIssue: flow.parseIssue });
+        } else {
+          for (const v of flow.values) hits.push({ line: newLine, value: v });
+        }
+        pending = null;
+        continue;
+      }
+
       if (pending) {
-        const val = parseUsesValue(trimmed.trim().replace(/^-\s*/, ''));
+        const val = parseUsesValue(trimmedBody.trim().replace(/^-\s*/, ''));
         if (!val) {
           hits.push({
             line: pending.line,

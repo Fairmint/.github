@@ -10,17 +10,7 @@ import {
 } from '../run-guard.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
 
-function freshOverrideTimeline(actor = 'maintainer') {
-  return [
-    { event: 'committed', created_at: '2025-03-01T10:00:00Z' },
-    {
-      event: 'labeled',
-      label: { name: OVERRIDE_LABEL },
-      actor: { login: actor },
-      created_at: '2025-03-01T11:00:00Z',
-    },
-  ];
-}
+const HEAD_SHA = 'cccccccccccccccccccccccccccccccccccccccc';
 
 describe('override permission rules', () => {
   it('rejects PR contributor self-label', () => {
@@ -79,15 +69,25 @@ describe('override permission rules', () => {
 });
 
 describe('evaluateOverride', () => {
-  const basePr = { number: 1, user: { login: 'author' } };
+  const basePr = {
+    number: 1,
+    user: { login: 'author' },
+    head: { sha: HEAD_SHA },
+  };
 
-  it('uses latest labeled timeline event when fresh', async () => {
+  it('accepts override when bot comment approved-sha matches head', async () => {
+    const body = `<!-- agent-config-guard -->\napproved-sha: ${HEAD_SHA}\napproved-by: maint`;
     const deps = {
-      listTimelineEvents: async () => freshOverrideTimeline('maint'),
       listPullCommits: async () => [],
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
+      listIssueComments: async () => [
+        { id: 1, body, user: { login: 'github-actions[bot]' } },
+      ],
     };
-    const result = await evaluateOverride(deps, 'o', 'r', basePr);
+    const result = await evaluateOverride(deps, 'o', 'r', basePr, {
+      hasOverrideLabel: true,
+      headSha: HEAD_SHA,
+    });
     assert.equal(result.valid, true);
     assert.equal(result.by, 'maint');
   });
@@ -162,18 +162,34 @@ describe('runGuard integration with injected deps', () => {
   });
 
   it('passes flagged PR with valid maintainer override', async () => {
+    /** @type {string | null} */
+    let stored = null;
     const deps = makeDeps({
       listPullFiles: async () => [
         { filename: '.cursor/environment.json', status: 'modified' },
       ],
       listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
-      listTimelineEvents: async () => freshOverrideTimeline('maintainer'),
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
+      listIssueComments: async () =>
+        stored
+          ? [{ id: 1, body: stored, user: { login: 'github-actions[bot]' } }]
+          : [],
+      createIssueComment: async (_o, _r, _n, body) => {
+        stored = body;
+      },
+      updateIssueComment: async (_o, _r, _id, body) => {
+        stored = body;
+      },
     });
     baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({
-      event: baseEvent,
-      eventName: 'labeled',
+      event: {
+        action: 'labeled',
+        label: { name: OVERRIDE_LABEL },
+        sender: { login: 'maintainer' },
+        pull_request: baseEvent.pull_request,
+      },
+      eventName: 'pull_request',
       repository: repo,
       inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
       deps,

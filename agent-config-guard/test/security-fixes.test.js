@@ -11,13 +11,11 @@ import {
   CHANGE_LABEL,
   OVERRIDE_LABEL,
   collectContributorLoginsFromCommits,
-  escapeMarkdownInline,
-  getLatestHeadActivityIso,
+  formatFindingsForComment,
   isGuardOwnedComment,
-  isOverrideLabelFresh,
   isPullFileListTruncated,
-  evaluateOverride,
   isValidOverridePermission,
+  markdownCodeSpan,
   runGuard,
 } from '../run-guard.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
@@ -26,35 +24,41 @@ import { createGithubClient } from '../github-api.js';
 const owners = buildAllowlistedOwners([]);
 const wfOpts = { allowlistedOwners: owners, requireShaForAllowlisted: false };
 
-describe('H1 override label must be newer than latest head activity', () => {
-  it('rejects maintainer label predating the latest commit on a labeled event', async () => {
-    const timeline = [
+describe('R3 inline flow mapping uses references', () => {
+  it('flags flow mapping with name and uses', () => {
+    const f = flagUsesFromWorkflowFile(
       {
-        event: 'committed',
-        created_at: '2025-01-02T12:00:00Z',
+        filename: '.github/workflows/x.yml',
+        status: 'modified',
+        patch: '@@ -1,0 +1,1 @@\n+      - { name: x, uses: evil/act@v1 }',
       },
-      {
-        event: 'labeled',
-        label: { name: OVERRIDE_LABEL },
-        actor: { login: 'maint' },
-        created_at: '2025-01-01T12:00:00Z',
-      },
-    ];
-    const labelEv = timeline[1];
-    const head = getLatestHeadActivityIso(timeline, {});
-    assert.equal(isOverrideLabelFresh(labelEv, head), false);
+      wfOpts,
+    );
+    assert.ok(f.some((x) => x.value === 'evil/act@v1'));
+  });
 
-    const deps = {
-      listTimelineEvents: async () => timeline,
-      listPullCommits: async () => [],
-      getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
-    };
-    const result = await evaluateOverride(deps, 'o', 'r', {
-      number: 1,
-      user: { login: 'author' },
-    });
-    assert.equal(result.valid, false);
-    assert.equal(result.reason, 'stale');
+  it('flags compact flow mapping uses', () => {
+    const f = flagUsesFromWorkflowFile(
+      {
+        filename: '.github/workflows/x.yml',
+        status: 'modified',
+        patch: '@@ -1,0 +1,1 @@\n+      - {uses: evil/act@v1}',
+      },
+      wfOpts,
+    );
+    assert.ok(f.some((x) => x.value === 'evil/act@v1'));
+  });
+
+  it('flags quoted uses key inside flow mapping', () => {
+    const f = flagUsesFromWorkflowFile(
+      {
+        filename: '.github/workflows/x.yml',
+        status: 'modified',
+        patch: '@@ -1,0 +1,1 @@\n+      - { "uses": evil/act@v1 }',
+      },
+      wfOpts,
+    );
+    assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
 });
 
@@ -278,56 +282,25 @@ describe('L2 missing patch without head content flags workflow', () => {
   });
 });
 
-describe('L3 markdown escaping', () => {
-  it('escapes backticks in paths for comments', () => {
-    assert.equal(escapeMarkdownInline('we`ird'), 'we\\`ird');
+describe('L3 markdown path code spans', () => {
+  it('wraps paths with backticks in double-backtick code spans', () => {
+    const wrapped = markdownCodeSpan('we`ird.ts:1');
+    const comment = formatFindingsForComment([
+      { message: 'test', filename: 'we`ird.ts', line: 1 },
+    ]);
+    assert.ok(comment.includes(wrapped));
   });
 });
 
-describe('stale override on labeled event without label removal', () => {
-  it('does not pass override when label removal failed but label is stale', async () => {
-    const deps = {
-      listPullFiles: async () => [
-        { filename: '.cursor/environment.json', status: 'modified' },
-      ],
-      listPullCommits: async () => [],
-      listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }, { name: CHANGE_LABEL }],
-      listTimelineEvents: async () => [
-        { event: 'committed', created_at: '2025-02-02T00:00:00Z' },
-        {
-          event: 'labeled',
-          label: { name: OVERRIDE_LABEL },
-          actor: { login: 'maint' },
-          created_at: '2025-02-01T00:00:00Z',
-        },
-      ],
-      getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
-      listIssueComments: async () => [],
-      createIssueComment: async () => {},
-      updateIssueComment: async () => {},
-      addLabelsToIssue: async () => {},
-      removeLabelFromIssue: async () => {
-        throw Object.assign(new Error('403'), { status: 403 });
-      },
-      ensureLabelExists: async () => {},
-      getBlobSize: async () => null,
-      getFileContent: async () => null,
-    };
-    const result = await runGuard({
-      event: {
-        pull_request: {
-          number: 1,
-          user: { login: 'author' },
-          head: { sha: 'h' },
-          base: { sha: 'b' },
-          changed_files: 1,
-        },
-      },
-      eventName: 'labeled',
-      repository: { owner: { login: 'o' }, name: 'r' },
-      inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
-      deps,
-    });
-    assert.equal(result.outcome, 'fail');
+describe('run block scalar contents', () => {
+  it('does not flag uses-looking lines inside run block scalars', () => {
+    const patch =
+      '@@ -1,0 +1,4 @@\n+      - run: |\n+          echo "uses: something"\n+          npm test\n+      - uses: evil/act@v1';
+    const f = flagUsesFromWorkflowFile(
+      { filename: '.github/workflows/x.yml', status: 'modified', patch },
+      wfOpts,
+    );
+    assert.ok(f.every((x) => x.value !== 'something'));
+    assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
 });

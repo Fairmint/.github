@@ -50,13 +50,47 @@ export function writeStepSummary(markdown) {
 }
 
 /**
+ * Plain-text sanitizer for summary lines (not inside code spans).
  * @param {string} text
  */
 export function escapeMarkdownInline(text) {
-  return String(text)
-    .replace(/\\/g, '\\\\')
-    .replace(/`/g, '\\`')
-    .replace(/\r?\n/g, ' ');
+  return String(text).replace(/\r?\n/g, ' ');
+}
+
+/**
+ * Wrap a path or identifier in a padded double-backtick code span (safe with inner backticks).
+ * @param {string} text
+ */
+export function markdownCodeSpan(text) {
+  const inner = String(text).replace(/\r?\n/g, ' ');
+  return `\`\` ${inner} \`\``;
+}
+
+/**
+ * @param {string | undefined} body
+ * @returns {{ sha: string, by: string } | null}
+ */
+export function parseApprovalFromComment(body) {
+  if (!body) return null;
+  const shaMatch = body.match(/approved-sha:\s*([0-9a-f]{7,40})\b/i);
+  const byMatch = body.match(/approved-by:\s*(\S+)/i);
+  if (!shaMatch || !byMatch) return null;
+  return { sha: shaMatch[1].toLowerCase(), by: byMatch[1] };
+}
+
+/**
+ * @param {string} body
+ * @param {{ sha: string, by: string } | null | undefined} approval
+ */
+export function applyApprovalToCommentBody(body, approval) {
+  const stripped = body
+    .replace(/\napproved-sha:\s*[0-9a-f]+\s*/gi, '\n')
+    .replace(/\napproved-by:\s*\S+\s*/gi, '\n');
+  if (!approval?.sha || !approval.by) return stripped;
+  return stripped.replace(
+    COMMENT_MARKER,
+    `${COMMENT_MARKER}\napproved-sha: ${approval.sha}\napproved-by: ${approval.by}`,
+  );
 }
 
 /**
@@ -175,33 +209,6 @@ function dedupeFindings(findings) {
 }
 
 /**
- * @param {object[]} timelineEvents
- * @param {object} pr
- */
-export function getLatestHeadActivityIso(timelineEvents, pr) {
-  /** @type {string | null} */
-  let latest = null;
-  for (const ev of timelineEvents) {
-    if (ev.event !== 'committed' && ev.event !== 'head_ref_force_pushed') continue;
-    const t = ev.created_at ?? ev.commit?.author?.date ?? ev.commit?.committer?.date;
-    if (typeof t === 'string' && (!latest || t > latest)) latest = t;
-  }
-  if (!latest && typeof pr.updated_at === 'string') latest = pr.updated_at;
-  return latest;
-}
-
-/**
- * @param {object} labelEvent
- * @param {string | null} headActivityIso
- */
-export function isOverrideLabelFresh(labelEvent, headActivityIso) {
-  const labelAt = labelEvent.created_at;
-  if (!labelAt) return false;
-  if (!headActivityIso) return true;
-  return labelAt > headActivityIso;
-}
-
-/**
  * @param {object[]} commits
  * @param {string | undefined} prAuthorLogin
  */
@@ -241,13 +248,13 @@ No agent-config or high-risk workflow changes detected in this PR.`;
 
   const list = findings
     .map((f) => {
-      const path = escapeMarkdownInline(f.filename ?? '?');
+      const path = f.filename ?? '?';
       const line = f.line ? `:${f.line}` : '';
-      return `- \`${path}${line}\` — ${escapeMarkdownInline(f.message)}`;
+      return `- ${markdownCodeSpan(`${path}${line}`)} — ${escapeMarkdownInline(f.message)}`;
     })
     .join('\n');
 
-  return `${COMMENT_MARKER}
+  const base = `${COMMENT_MARKER}
 ### Agent config guard — review required
 
 This PR touches files that can make AI agents or editors **run code automatically**, or changes third-party GitHub Actions references.
@@ -262,7 +269,16 @@ ${list}
 - Large \`setup.js\` loaders (e.g. \`node .github/setup.js\`)
 - Unpinned or non-allowlisted \`uses:\` action references in workflows
 
-**Override:** A maintainer who did **not** author or commit on this PR must add the \`${OVERRIDE_LABEL}\` label **after** the latest commit. New commits invalidate an existing override.`;
+**Override:** A maintainer who did **not** author or commit on this PR must add the \`${OVERRIDE_LABEL}\` label on the **current head commit** (\`approved-sha\` in this comment must match \`pull_request.head.sha\`). Any new push changes the head SHA and invalidates the override until a maintainer labels again.`;
+  return base;
+}
+
+/**
+ * @param {Finding[]} findings
+ * @param {{ sha: string, by: string } | null | undefined} approval
+ */
+export function formatGuardCommentBody(findings, approval) {
+  return applyApprovalToCommentBody(formatFindingsForComment(findings), approval);
 }
 
 /**
@@ -384,13 +400,45 @@ export async function runGuard(options) {
   const hasChangeLabel = labelsOnIssue.some((l) => l.name === CHANGE_LABEL);
   const hasOverrideLabel = labelsOnIssue.some((l) => l.name === OVERRIDE_LABEL);
 
-  let override = { valid: false };
-  if (findings.length > 0 && hasOverrideLabel) {
-    override = await evaluateOverride(deps, owner, repo, pr);
+  /** @type {{ sha: string, by: string } | null} */
+  let approvalRecord = null;
+  const isOverrideLabelEvent =
+    eventName === 'pull_request' &&
+    event.action === 'labeled' &&
+    event.label?.name === OVERRIDE_LABEL;
+
+  if (isOverrideLabelEvent && typeof event.sender?.login === 'string' && headSha) {
+    const actorCheck = await validateOverrideActor(deps, owner, repo, pr, event.sender.login);
+    if (actorCheck.valid) {
+      approvalRecord = { sha: headSha, by: event.sender.login };
+    }
+  } else {
+    approvalRecord = await readPersistedApproval(deps, owner, repo, prNumber, pr, headSha);
   }
 
-  const commentBody = formatFindingsForComment(findings);
-  await safeUpsertComment(deps, owner, repo, prNumber, commentBody, findings.length === 0);
+  const commentBody = formatGuardCommentBody(findings, approvalRecord);
+  const commentWritten = await safeUpsertComment(
+    deps,
+    owner,
+    repo,
+    prNumber,
+    commentBody,
+    findings.length === 0,
+    approvalRecord != null,
+  );
+
+  if (isOverrideLabelEvent && approvalRecord && !commentWritten) {
+    approvalRecord = null;
+  }
+
+  let override = { valid: false };
+  if (findings.length > 0 && hasOverrideLabel) {
+    override = await evaluateOverride(deps, owner, repo, pr, {
+      hasOverrideLabel: true,
+      headSha,
+      approvalHint: approvalRecord,
+    });
+  }
 
   if (findings.length > 0) {
     await safeEnsureAndSetLabel(
@@ -413,7 +461,7 @@ export async function runGuard(options) {
     summaryParts.push(
       `**Result:** pass with override — flagged ${findings.length} item(s).`,
       '',
-      `Override by \`${escapeMarkdownInline(override.by ?? '')}\` (${escapeMarkdownInline(override.role ?? override.permission ?? 'maintainer')}).`,
+      `Override by ${markdownCodeSpan(override.by ?? '')} (${escapeMarkdownInline(override.role ?? override.permission ?? 'maintainer')}) at approved-sha ${markdownCodeSpan(override.sha ?? headSha ?? '')}.`,
     );
   } else {
     summaryParts.push(
@@ -433,7 +481,7 @@ export async function runGuard(options) {
   if (findings.length > 0 && hasOverrideLabel && !override.valid) {
     summaryParts.push(
       '',
-      '_Override label is stale or not from an eligible maintainer (must be after the latest push and not from a PR author/committer)._',
+      '_Override label is present but not valid: missing or stale `approved-sha` in the bot comment, fork PR without a recorded approval, or actor is not an eligible maintainer._',
     );
   }
   writeStepSummary(summaryParts.join('\n'));
@@ -455,38 +503,17 @@ export async function runGuard(options) {
  * @param {string} owner
  * @param {string} repo
  * @param {object} pr
+ * @param {string} actorLogin
  */
-export async function evaluateOverride(deps, owner, repo, pr) {
-  let events;
-  try {
-    events = await deps.listTimelineEvents(owner, repo, pr.number);
-  } catch (err) {
-    coreWarning(`Could not read issue timeline for override: ${err.message}`);
-    return { valid: false };
-  }
-
-  /** @type {object | undefined} */
-  let latestLabel;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i];
-    if (ev.event === 'labeled' && ev.label?.name === OVERRIDE_LABEL) {
-      latestLabel = ev;
-      break;
-    }
-  }
-  if (!latestLabel?.actor?.login) return { valid: false };
-
-  const headActivity = getLatestHeadActivityIso(events, pr);
-  if (!isOverrideLabelFresh(latestLabel, headActivity)) {
-    return { valid: false, reason: 'stale' };
-  }
+export async function validateOverrideActor(deps, owner, repo, pr, actorLogin) {
+  if (!actorLogin) return { valid: false, reason: 'no_actor' };
 
   let commits;
   try {
     commits = await deps.listPullCommits(owner, repo, pr.number);
   } catch (err) {
     coreWarning(`Could not list PR commits for override: ${err.message}`);
-    return { valid: false };
+    return { valid: false, reason: 'commits' };
   }
 
   const contributorLogins = collectContributorLoginsFromCommits(
@@ -494,7 +521,6 @@ export async function evaluateOverride(deps, owner, repo, pr) {
     pr.user?.login,
   );
 
-  const actorLogin = latestLabel.actor.login;
   if (contributorLogins.has(actorLogin)) {
     return { valid: false, reason: 'contributor' };
   }
@@ -504,7 +530,7 @@ export async function evaluateOverride(deps, owner, repo, pr) {
     perm = await deps.getCollaboratorPermission(owner, repo, actorLogin);
   } catch (err) {
     coreWarning(`Could not read permission for @${actorLogin}: ${err.message}`);
-    return { valid: false };
+    return { valid: false, reason: 'permission' };
   }
 
   const ok = isValidOverridePermission({
@@ -520,6 +546,73 @@ export async function evaluateOverride(deps, owner, repo, pr) {
     by: actorLogin,
     role: perm.role_name,
     permission: perm.permission,
+  };
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {number} issueNumber
+ * @param {object} pr
+ * @param {string | undefined} headSha
+ */
+async function readPersistedApproval(deps, owner, repo, issueNumber, pr, headSha) {
+  if (!headSha) return null;
+  let comments;
+  try {
+    comments = await deps.listIssueComments(owner, repo, issueNumber);
+  } catch (err) {
+    if (isPermissionError(err)) return null;
+    coreWarning(`Could not list issue comments: ${err.message}`);
+    return null;
+  }
+  const guard = comments.find((c) => isGuardOwnedComment(c));
+  const parsed = parseApprovalFromComment(guard?.body);
+  if (!parsed || parsed.sha !== headSha.toLowerCase()) return null;
+  const actorCheck = await validateOverrideActor(deps, owner, repo, pr, parsed.by);
+  if (!actorCheck.valid) return null;
+  return parsed;
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {object} pr
+ * @param {{ hasOverrideLabel?: boolean, headSha?: string, approvalHint?: { sha: string, by: string } | null }} [options]
+ */
+export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
+  if (options.hasOverrideLabel === false) return { valid: false };
+  const headSha = (options.headSha ?? pr.head?.sha)?.toLowerCase();
+  if (!headSha) return { valid: false, reason: 'no_head' };
+
+  let approval = options.approvalHint ?? null;
+  if (!approval) {
+    let comments;
+    try {
+      comments = await deps.listIssueComments(owner, repo, pr.number);
+    } catch (err) {
+      if (isPermissionError(err)) return { valid: false, reason: 'no_approval' };
+      coreWarning(`Could not list issue comments for override: ${err.message}`);
+      return { valid: false };
+    }
+    const guard = comments.find((c) => isGuardOwnedComment(c));
+    approval = parseApprovalFromComment(guard?.body);
+  }
+
+  if (!approval?.sha || !approval.by) return { valid: false, reason: 'no_approval' };
+  if (approval.sha !== headSha) return { valid: false, reason: 'stale' };
+
+  const actorCheck = await validateOverrideActor(deps, owner, repo, pr, approval.by);
+  if (!actorCheck.valid) return { valid: false, reason: actorCheck.reason ?? 'invalid' };
+
+  return {
+    valid: true,
+    by: approval.by,
+    sha: approval.sha,
+    role: actorCheck.role,
+    permission: actorCheck.permission,
   };
 }
 
@@ -558,19 +651,26 @@ async function safeListLabels(deps, owner, repo, issueNumber) {
  * @param {string} body
  * @param {boolean} nothingFlagged
  */
-async function safeUpsertComment(deps, owner, repo, issueNumber, body, nothingFlagged) {
+/**
+ * @returns {Promise<boolean>} whether a comment was created or updated
+ */
+async function safeUpsertComment(deps, owner, repo, issueNumber, body, nothingFlagged, forceWrite = false) {
   try {
     const comments = await deps.listIssueComments(owner, repo, issueNumber);
     const existing = comments.find((c) => isGuardOwnedComment(c));
     if (existing) {
       await deps.updateIssueComment(owner, repo, existing.id, body);
-    } else if (!nothingFlagged) {
-      await deps.createIssueComment(owner, repo, issueNumber, body);
+      return true;
     }
+    if (!nothingFlagged || forceWrite) {
+      await deps.createIssueComment(owner, repo, issueNumber, body);
+      return true;
+    }
+    return false;
   } catch (err) {
     if (isPermissionError(err)) {
       coreWarning(`Cannot post or update PR comment (typical on fork PRs): ${err.message}`);
-      return;
+      return false;
     }
     throw err;
   }

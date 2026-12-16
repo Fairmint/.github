@@ -30,7 +30,7 @@ jobs:
 
 Pin the action to a **full commit SHA** after merge and `v1` tag.
 
-Use a **concurrency group per PR** but do **not** set `cancel-in-progress: true`. If a `synchronize` run is cancelled before it finishes, an older `agent-config-reviewed` label can survive across new commits and incorrectly unblock the PR on the next `labeled`/`reopened` run. Staleness is enforced from the issue timeline (label must be newer than the latest commit), but avoiding cancelled runs removes a race the timeline check alone cannot fix when label removal never ran.
+Use a **concurrency group per PR** but do **not** set `cancel-in-progress: true`. A cancelled `synchronize` run may skip best-effort label cleanup; override validity is tied to the **head SHA** recorded in the bot comment (see below), not label removal alone.
 
 ## Inputs
 
@@ -64,7 +64,7 @@ Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insens
 - **`docker://` references are never allowlisted** (digest-pinned or not); use GitHub Actions from approved owners instead
 - Non-allowlisted GitHub Action owners are flagged even when SHA-pinned
 - Allowlisted owners may use tags unless `require-sha-for-allowlisted` is set
-- Parser tolerates spacing/quotes around `uses`, values on the following line, and quoted `"uses"` keys
+- Parser tolerates spacing/quotes around `uses`, values on the following line, quoted `"uses"` keys, and inline flow mappings (`- { uses: owner/action@v1 }`); it skips `run: |` / `run: >` block bodies so script text is not scanned as YAML keys
 
 Renames match **old or new** paths; **deletions** still flag guarded paths.
 
@@ -84,17 +84,24 @@ On each `pull_request` event:
 
 Label: `agent-config-reviewed`.
 
-Valid when the **latest** `labeled` timeline event for that label:
+When a maintainer adds the label (`pull_request` / `labeled`), the action records an override in its sticky **`github-actions[bot]`** comment:
 
-- has `created_at` **after** the latest `committed` / `head_ref_force_pushed` activity on the PR (so stale labels never revive after a push, even if label removal failed or a concurrent run was cancelled),
-- was added by someone who is **not** the PR author and did **not** author or commit any commit on the PR (`pulls.listCommits`), and
-- has `admin` or `maintain` on the repo (`repos.getCollaboratorPermissionLevel` → `role_name`), with fallback `permission === 'admin'` if `role_name` is absent.
+- `approved-sha: <pull_request.head.sha>` (current head at label time)
+- `approved-by: <sender.login>` (the actor who applied the label)
 
-On `synchronize`, the action still **tries** to remove `agent-config-reviewed` (best effort on forks), but validity does **not** depend on removal succeeding.
+On every later run the override is valid only when **all** of the following hold:
+
+- the `agent-config-reviewed` label is still present,
+- the bot comment’s `approved-sha` equals the **current** `pull_request.head.sha` (any push changes the head SHA and invalidates the override until a maintainer labels again),
+- `approved-by` is still allowed: not the PR author, not a commit author/committer on the PR (`pulls.listCommits`), and still has `admin` or `maintain` (`repos.getCollaboratorPermissionLevel` → `role_name`, or `permission === 'admin'`).
+
+Only comments authored by `github-actions[bot]` with the guard marker are trusted (a contributor cannot forge approval metadata).
+
+On `synchronize`, the action still **tries** to remove `agent-config-reviewed` for clarity; validity does **not** depend on removal succeeding.
 
 ### Fork PRs
 
-`pull_request` from a fork uses a read-only `GITHUB_TOKEN`. Comment and label steps **warn** and continue; summary, fail/pass status, and override permission checks still run.
+`pull_request` from a fork uses a read-only `GITHUB_TOKEN`. The guard **cannot create or update** the sticky comment, so it **cannot record** `approved-sha` / `approved-by`. An override label alone is **not** sufficient on fork PRs — the check **fails closed** until a maintainer uses another path (for example, pushing the same changes to a branch on the base repo). Comment and label mutation steps **warn** on 403; file-list and finding logic still run.
 
 ## Permissions
 
