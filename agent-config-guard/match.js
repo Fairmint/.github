@@ -180,7 +180,7 @@ export function parseUsesValue(raw) {
  */
 function isRunBlockScalarStart(trimmedLine) {
   return (
-    /^(?:-\s*)?run\s*:\s*(\||>)\s*$/i.test(trimmedLine) ||
+    /^(?:-\s*)?run\s*:\s*(\||>)[-+]?\s*(?:#.*)?$/i.test(trimmedLine) ||
     /^(?:-\s*)?run\s*:\s*$/i.test(trimmedLine)
   );
 }
@@ -230,6 +230,16 @@ function lineIndent(line) {
 }
 
 /**
+ * Column of the `run` key (block content must be indented past this).
+ * @param {string} line
+ */
+function runKeyColumn(line) {
+  const idx = line.search(/\brun\s*:/i);
+  if (idx >= 0) return idx;
+  return lineIndent(line);
+}
+
+/**
  * @typedef {{ line: number, value: string, parseIssue?: string }} UsesHit
  */
 
@@ -261,7 +271,7 @@ export function scanUsesInWorkflowContent(content) {
     }
 
     if (isRunBlockScalarStart(trimmed)) {
-      runBlock = { indent: lineIndent(raw) };
+      runBlock = { indent: runKeyColumn(raw) };
       continue;
     }
 
@@ -529,24 +539,6 @@ export function flagUsesFromWorkflowFile(file, opts) {
     allowlistedOwners: opts.allowlistedOwners,
     requireShaForAllowlisted: opts.requireShaForAllowlisted,
   };
-
-  if (file.patch) {
-    const scan = scanUsesInWorkflowPatch(file.patch);
-    if (!scan.confident) {
-      findings.push({
-        file: file.filename,
-        line: 0,
-        value: '',
-        reason: 'could not confidently parse workflow patch for uses: references',
-      });
-      return findings;
-    }
-    for (const hit of scan.hits) {
-      const f = findingFromUsesHit(hit, refOpts, file.filename);
-      if (f) findings.push(f);
-    }
-    return findings;
-  }
 
   if (opts.headContent == null) {
     findings.push({

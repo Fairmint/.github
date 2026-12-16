@@ -2,7 +2,8 @@ name: Agent config guard
 description: >-
   Flags pull requests that change AI agent/editor auto-run configuration,
   oversized setup.js loaders, or non-allowlisted GitHub Actions references.
-  Uses the GitHub REST API only (no checkout of PR code).
+  Uses the GitHub REST API only (no checkout of PR code). Caller workflows
+  need contents:read, actions:read, pull-requests:write, and issues:write.
 
 inputs:
   github-token:

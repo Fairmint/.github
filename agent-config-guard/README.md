@@ -56,7 +56,7 @@ Path rules live in `match.js` as `GUARDED_PATH_RULES`. Matching is **case-insens
 - `.github/workflows/agent-config-guard.yml` (caller workflow)
 - `.github/actions/**/action.yml` and `action.yaml` (composite action definitions — any edit is flagged, not only `uses:`)
 - Any **added/modified/renamed/copied/changed** `setup.js` elsewhere **larger than 500 KB** (blob metadata)
-- Workflow supply chain: under `.github/workflows/**` and composite action YAML, **new** `uses:` references on added patch lines, or (when no patch) new values vs base/head — unparsable YAML or missing patch/contents **flags the file** (fail closed)
+- Workflow supply chain: for each changed workflow/composite file, the action loads **full base and head** contents at their commit SHAs (never PR patches), diffs `uses:` references, and flags new or changed non-allowlisted values — missing/unreadable head content or unparsable YAML **flags the file** (fail closed)
 
 `uses:` rules (summary):
 
@@ -82,26 +82,17 @@ On each `pull_request` event:
 
 ### Override
 
-Label: `agent-config-reviewed`.
+Label: `agent-config-reviewed`. The sticky PR comment is **display only**; override decisions never read comment text.
 
-When a maintainer adds the label (`pull_request` / `labeled`), the action records an override in its sticky **`github-actions[bot]`** comment:
+**On `pull_request` / `labeled`:** override is valid in that run when `sender` is eligible (not the PR author or a PR committer; `admin` or `maintain`), and a re-fetched pull request still has the same `head.sha` as the event.
 
-- `approved-sha: <pull_request.head.sha>` (current head at label time)
-- `approved-by: <sender.login>` (the actor who applied the label)
+**On all other events** (for example `synchronize`, `reopened`): override is valid only when the label is present, the **latest** timeline `labeled` event for that label is from an eligible actor, and that event’s `created_at` is **after** the earliest GitHub Actions workflow run `created_at` for the current `head.sha` (`GET /repos/{owner}/{repo}/actions/runs?head_sha=…`). Missing timeline, runs, or permissions data → **fail closed**.
 
-On every later run the override is valid only when **all** of the following hold:
-
-- the `agent-config-reviewed` label is still present,
-- the bot comment’s `approved-sha` equals the **current** `pull_request.head.sha` (any push changes the head SHA and invalidates the override until a maintainer labels again),
-- `approved-by` is still allowed: not the PR author, not a commit author/committer on the PR (`pulls.listCommits`), and still has `admin` or `maintain` (`repos.getCollaboratorPermissionLevel` → `role_name`, or `permission === 'admin'`).
-
-Only comments authored by `github-actions[bot]` with the guard marker are trusted (a contributor cannot forge approval metadata).
-
-On `synchronize`, the action still **tries** to remove `agent-config-reviewed` for clarity; validity does **not** depend on removal succeeding.
+On `synchronize`, the action still **tries** to remove `agent-config-reviewed` for clarity.
 
 ### Fork PRs
 
-`pull_request` from a fork uses a read-only `GITHUB_TOKEN`. The guard **cannot create or update** the sticky comment, so it **cannot record** `approved-sha` / `approved-by`. An override label alone is **not** sufficient on fork PRs — the check **fails closed** until a maintainer uses another path (for example, pushing the same changes to a branch on the base repo). Comment and label mutation steps **warn** on 403; file-list and finding logic still run.
+Pull requests whose **head branch lives on a fork** (`pull_request.head.repo.full_name` ≠ `github.repository`) **cannot be overridden** by this action (fail closed). Use a branch on the base repo instead. `GITHUB_TOKEN` on fork-originated workflows is also read-only for comment/label writes; those steps **warn** on 403.
 
 ## Permissions
 
@@ -110,11 +101,12 @@ Caller workflow needs:
 ```yaml
 permissions:
   contents: read
+  actions: read
   pull-requests: write
   issues: write
 ```
 
-`contents: read` is used for blob sizes and optional workflow file contents at known refs. Collaborator permission checks require sufficient repo access for the token (typically granted to `GITHUB_TOKEN` in same-repo PRs).
+`contents: read` loads workflow files and blob sizes at known refs. `actions: read` resolves the earliest workflow run time for each head SHA (override staleness). Collaborator permission checks require sufficient repo access for the token (typically granted to `GITHUB_TOKEN` in same-repo PRs).
 
 ## Development
 

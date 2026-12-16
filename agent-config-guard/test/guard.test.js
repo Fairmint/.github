@@ -72,21 +72,26 @@ describe('evaluateOverride', () => {
   const basePr = {
     number: 1,
     user: { login: 'author' },
-    head: { sha: HEAD_SHA },
+    head: { sha: HEAD_SHA, repo: { full_name: 'o/r' } },
   };
 
-  it('accepts override when bot comment approved-sha matches head', async () => {
-    const body = `<!-- agent-config-guard -->\napproved-sha: ${HEAD_SHA}\napproved-by: maint`;
+  it('accepts override on labeled pull_request event', async () => {
     const deps = {
       listPullCommits: async () => [],
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
-      listIssueComments: async () => [
-        { id: 1, body, user: { login: 'github-actions[bot]' } },
-      ],
+      listIssueComments: async () => [],
+      getPullRequest: async () => ({ head: { sha: HEAD_SHA } }),
+      getEarliestWorkflowRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
+      listTimelineEvents: async () => [],
     };
     const result = await evaluateOverride(deps, 'o', 'r', basePr, {
       hasOverrideLabel: true,
       headSha: HEAD_SHA,
+      eventName: 'pull_request',
+      eventAction: 'labeled',
+      eventLabelName: OVERRIDE_LABEL,
+      senderLogin: 'maint',
+      repository: { owner: { login: 'o' }, name: 'r', full_name: 'o/r' },
     });
     assert.equal(result.valid, true);
     assert.equal(result.by, 'maint');
@@ -109,16 +114,18 @@ describe('runGuard integration with injected deps', () => {
       addLabelsToIssue: async () => {},
       removeLabelFromIssue: async () => {},
       ensureLabelExists: async () => {},
+      getPullRequest: async () => ({ head: { sha: 'headsha' } }),
+      getEarliestWorkflowRunCreatedAtForHead: async () => '2026-12-16T12:00:00Z',
       ...overrides,
     };
   }
 
-  const repo = { owner: { login: 'Fairmint' }, name: 'demo' };
+  const repo = { owner: { login: 'Fairmint' }, name: 'demo', full_name: 'Fairmint/demo' };
   const baseEvent = {
     pull_request: {
       number: 9,
       user: { login: 'author' },
-      head: { sha: 'headsha' },
+      head: { sha: 'headsha', repo: { full_name: 'Fairmint/demo' } },
       base: { sha: 'basesha' },
       changed_files: 0,
       labels: [],
@@ -133,8 +140,8 @@ describe('runGuard integration with injected deps', () => {
       },
     });
     const result = await runGuard({
-      event: baseEvent,
-      eventName: 'opened',
+      event: { action: 'opened', pull_request: baseEvent.pull_request },
+      eventName: 'pull_request',
       repository: repo,
       inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
       deps,
@@ -151,8 +158,8 @@ describe('runGuard integration with injected deps', () => {
     });
     baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({
-      event: baseEvent,
-      eventName: 'opened',
+      event: { action: 'opened', pull_request: baseEvent.pull_request },
+      eventName: 'pull_request',
       repository: repo,
       inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
       deps,
@@ -210,11 +217,20 @@ describe('runGuard integration with injected deps', () => {
       removeLabelFromIssue: async (_o, _r, _n, label) => {
         if (label === OVERRIDE_LABEL) removed = true;
       },
+      listTimelineEvents: async () => [
+        {
+          event: 'labeled',
+          label: { name: OVERRIDE_LABEL },
+          actor: { login: 'maintainer' },
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+      getEarliestWorkflowRunCreatedAtForHead: async () => '2026-12-16T12:00:00Z',
     });
     baseEvent.pull_request.changed_files = 1;
     const result = await runGuard({
-      event: baseEvent,
-      eventName: 'synchronize',
+      event: { action: 'synchronize', pull_request: baseEvent.pull_request },
+      eventName: 'pull_request',
       repository: repo,
       inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
       deps,

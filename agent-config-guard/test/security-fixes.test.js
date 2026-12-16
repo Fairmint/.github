@@ -25,71 +25,60 @@ const owners = buildAllowlistedOwners([]);
 const wfOpts = { allowlistedOwners: owners, requireShaForAllowlisted: false };
 
 describe('R3 inline flow mapping uses references', () => {
+  const base = 'jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n';
+
   it('flags flow mapping with name and uses', () => {
+    const head = `${base}      - { name: x, uses: evil/act@v1 }\n`;
     const f = flagUsesFromWorkflowFile(
-      {
-        filename: '.github/workflows/x.yml',
-        status: 'modified',
-        patch: '@@ -1,0 +1,1 @@\n+      - { name: x, uses: evil/act@v1 }',
-      },
-      wfOpts,
+      { filename: '.github/workflows/x.yml', status: 'modified' },
+      { ...wfOpts, baseContent: base, headContent: head },
     );
     assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
 
   it('flags compact flow mapping uses', () => {
+    const head = `${base}      - {uses: evil/act@v1}\n`;
     const f = flagUsesFromWorkflowFile(
-      {
-        filename: '.github/workflows/x.yml',
-        status: 'modified',
-        patch: '@@ -1,0 +1,1 @@\n+      - {uses: evil/act@v1}',
-      },
-      wfOpts,
+      { filename: '.github/workflows/x.yml', status: 'modified' },
+      { ...wfOpts, baseContent: base, headContent: head },
     );
     assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
 
   it('flags quoted uses key inside flow mapping', () => {
+    const head = `${base}      - { "uses": evil/act@v1 }\n`;
     const f = flagUsesFromWorkflowFile(
-      {
-        filename: '.github/workflows/x.yml',
-        status: 'modified',
-        patch: '@@ -1,0 +1,1 @@\n+      - { "uses": evil/act@v1 }',
-      },
-      wfOpts,
+      { filename: '.github/workflows/x.yml', status: 'modified' },
+      { ...wfOpts, baseContent: base, headContent: head },
     );
     assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
 });
 
 describe('H2 robust uses parsing blocks bypass shapes', () => {
-  const patchNext =
-    '@@ -1,0 +1,3 @@\n+    steps:\n+      - uses:\n+          evil/act@v1';
-  const patchQuoted =
-    '@@ -1,0 +1,1 @@\n+      - "uses": evil/act@v1';
-  const patchSpace =
-    '@@ -1,0 +1,1 @@\n+      - uses : evil/act@v1';
-
   it('flags value on the line after uses:', () => {
+    const head = 'steps:\n  - uses:\n      evil/act@v1\n';
     const f = flagUsesFromWorkflowFile(
-      { filename: '.github/workflows/x.yml', status: 'modified', patch: patchNext },
-      wfOpts,
+      { filename: '.github/workflows/x.yml', status: 'modified' },
+      { ...wfOpts, baseContent: 'steps:\n  - uses: actions/checkout@v4\n', headContent: head },
     );
     assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
 
   it('flags quoted JSON-style uses key', () => {
+    const head = 'steps:\n  - "uses": evil/act@v1\n';
     const f = flagUsesFromWorkflowFile(
-      { filename: '.github/workflows/x.yml', status: 'modified', patch: patchQuoted },
-      wfOpts,
+      { filename: '.github/workflows/x.yml', status: 'modified' },
+      { ...wfOpts, baseContent: '', headContent: head },
     );
     assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
 
   it('flags uses key with space before colon', () => {
+    const head = 'steps:\n  - uses : evil/act@v1\n';
     const f = flagUsesFromWorkflowFile(
-      { filename: '.github/workflows/x.yml', status: 'modified', patch: patchSpace },
-      wfOpts,
+      { filename: '.github/workflows/x.yml', status: 'modified' },
+      { ...wfOpts, baseContent: '', headContent: head },
     );
     assert.ok(f.some((x) => x.value === 'evil/act@v1'));
   });
@@ -118,16 +107,17 @@ describe('H4 truncated PR file list fails closed', () => {
   it('runGuard fails when changed_files exceeds listed files', async () => {
     const result = await runGuard({
       event: {
+        action: 'opened',
         pull_request: {
           number: 1,
           user: { login: 'a' },
-          head: { sha: 'h' },
+          head: { sha: 'h', repo: { full_name: 'o/r' } },
           base: { sha: 'b' },
           changed_files: 4000,
         },
       },
-      eventName: 'opened',
-      repository: { owner: { login: 'o' }, name: 'r' },
+      eventName: 'pull_request',
+      repository: { owner: { login: 'o' }, name: 'r', full_name: 'o/r' },
       inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
       deps: {
         listPullFiles: async () => Array.from({ length: 3000 }, (_, i) => ({
@@ -146,6 +136,8 @@ describe('H4 truncated PR file list fails closed', () => {
         addLabelsToIssue: async () => {},
         removeLabelFromIssue: async () => {},
         ensureLabelExists: async () => {},
+        getPullRequest: async () => ({ head: { sha: 'h' } }),
+        getEarliestWorkflowRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
       },
     });
     assert.equal(result.outcome, 'failed');
@@ -294,11 +286,18 @@ describe('L3 markdown path code spans', () => {
 
 describe('run block scalar contents', () => {
   it('does not flag uses-looking lines inside run block scalars', () => {
-    const patch =
-      '@@ -1,0 +1,4 @@\n+      - run: |\n+          echo "uses: something"\n+          npm test\n+      - uses: evil/act@v1';
+    const base = 'jobs:\n  a:\n    steps:\n      - run: echo hi\n';
+    const head = `jobs:
+  a:
+    steps:
+      - run: |
+          echo "uses: something"
+          npm test
+      - uses: evil/act@v1
+`;
     const f = flagUsesFromWorkflowFile(
-      { filename: '.github/workflows/x.yml', status: 'modified', patch },
-      wfOpts,
+      { filename: '.github/workflows/x.yml', status: 'modified' },
+      { ...wfOpts, baseContent: base, headContent: head },
     );
     assert.ok(f.every((x) => x.value !== 'something'));
     assert.ok(f.some((x) => x.value === 'evil/act@v1'));

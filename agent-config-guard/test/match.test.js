@@ -186,20 +186,23 @@ describe('uses: parsing', () => {
   });
 
   it('reports file:line in workflow findings', () => {
-    const patch = `@@ -0,0 +1,3 @@
-+on: push
-+jobs:
-+  x:
-+    steps:
-+      - uses: someorg/someaction@v1
+    const head = `on: push
+jobs:
+  x:
+    steps:
+      - uses: someorg/someaction@v1
 `;
     const findings = flagUsesFromWorkflowFile(
       {
         filename: '.github/workflows/ci.yml',
         status: 'added',
-        patch,
       },
-      { allowlistedOwners: owners, requireShaForAllowlisted: false },
+      {
+        allowlistedOwners: owners,
+        requireShaForAllowlisted: false,
+        baseContent: '',
+        headContent: head,
+      },
     );
     assert.equal(findings.length, 1);
     assert.match(findings[0].reason, /allowlist/);
@@ -208,16 +211,17 @@ describe('uses: parsing', () => {
   it('parses composite action action.yaml', () => {
     const content = extractUsesFromYamlContent('runs:\n  using: composite\n');
     assert.equal(content.length, 0);
-    const patch = `@@ -1,1 +1,3 @@
-+    - uses: someorg/x@v1
-`;
     const f = flagUsesFromWorkflowFile(
       {
         filename: '.github/actions/foo/action.yaml',
         status: 'modified',
-        patch,
       },
-      { allowlistedOwners: owners, requireShaForAllowlisted: false },
+      {
+        allowlistedOwners: owners,
+        requireShaForAllowlisted: false,
+        baseContent: 'runs:\n  using: composite\n',
+        headContent: 'runs:\n  using: composite\nsteps:\n  - uses: someorg/x@v1\n',
+      },
     );
     assert.equal(f.length, 1);
   });

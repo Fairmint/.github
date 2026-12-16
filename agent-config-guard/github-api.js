@@ -138,6 +138,42 @@ export function createGithubClient(token) {
      * @param {string} repo
      * @param {number} issueNumber
      */
+    /**
+     * @param {string} owner
+     * @param {string} repo
+     * @param {number} pullNumber
+     */
+    async getPullRequest(owner, repo, pullNumber) {
+      return request(`/repos/${owner}/${repo}/pulls/${pullNumber}`);
+    },
+
+    /**
+     * Earliest Actions workflow run `created_at` for a commit SHA (paginated).
+     * @param {string} owner
+     * @param {string} repo
+     * @param {string} headSha
+     */
+    async getEarliestWorkflowRunCreatedAtForHead(owner, repo, headSha) {
+      /** @type {string | null} */
+      let earliest = null;
+      let page = 1;
+      while (true) {
+        const data = await request(
+          `/repos/${owner}/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100&page=${page}`,
+        );
+        const runs = data?.workflow_runs;
+        if (!Array.isArray(runs) || runs.length === 0) break;
+        for (const run of runs) {
+          if (typeof run.created_at === 'string' && (!earliest || run.created_at < earliest)) {
+            earliest = run.created_at;
+          }
+        }
+        if (runs.length < 100) break;
+        page += 1;
+      }
+      return earliest;
+    },
+
     async listPullCommits(owner, repo, pullNumber) {
       /** @type {object[]} */
       const all = [];
