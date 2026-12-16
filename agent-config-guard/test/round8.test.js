@@ -7,11 +7,8 @@ import {
   scanUsesInWorkflowContent,
 } from '../match.js';
 import {
-  OVERRIDE_LABEL,
-  WEB_FLOW_COMMITTER_LOGIN,
   collectFindings,
   escapeMarkdownInline,
-  evaluateOverride,
   formatFindingsForComment,
 } from '../run-guard.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
@@ -163,59 +160,6 @@ describe('comment escaping', () => {
     assert.ok(body.includes('also flagged'));
     assert.equal(body.includes('<!--evil-->'), false);
     assert.match(escapeMarkdownInline('<script>'), /&lt;script&gt;/);
-  });
-});
-
-describe('approval label vs guard labeled run (item 1)', () => {
-  const HEAD = 'b'.repeat(40);
-  const LABEL_AT = '2026-12-16T19:00:00.000Z';
-  const GUARD_RUN_AT = '2026-12-16T19:00:05.000Z';
-  const repo = { owner: { login: 'o' }, name: 'r', full_name: 'o/r' };
-  const pr = {
-    number: 1,
-    commits: 1,
-    user: { login: 'author' },
-    head: { sha: HEAD, repo: { full_name: 'o/r' } },
-  };
-
-  it('timeline path stays valid when only post-label run is guard labeled trigger', async () => {
-    let call = 0;
-    const result = await evaluateOverride(
-      {
-        listPullCommits: async () => [
-          { author: { login: 'author' }, committer: { login: WEB_FLOW_COMMITTER_LOGIN } },
-        ],
-        getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
-        listTimelineEvents: async () => [
-          {
-            event: 'labeled',
-            label: { name: OVERRIDE_LABEL },
-            actor: { login: 'maint' },
-            created_at: LABEL_AT,
-          },
-        ],
-        getPullRequest: async () => ({ head: { sha: HEAD } }),
-        getEarliestPullRequestRunCreatedAtForHead: async () => {
-          call += 1;
-          if (call === 1) return null;
-          return GUARD_RUN_AT;
-        },
-        listIssueComments: async () => [],
-      },
-      'o',
-      'r',
-      pr,
-      {
-        hasOverrideLabel: true,
-        headSha: HEAD,
-        eventName: 'pull_request',
-        eventAction: 'labeled',
-        eventLabelName: 'other-label',
-        repository: repo,
-        currentWorkflowId: 1,
-      },
-    );
-    assert.equal(result.valid, true);
   });
 });
 

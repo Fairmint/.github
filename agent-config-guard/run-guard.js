@@ -14,6 +14,9 @@ export const CHANGE_LABEL = 'agent-config-change';
 export const COMMENT_MARKER = '<!-- agent-config-guard -->';
 export const GUARD_BOT_LOGIN = 'github-actions[bot]';
 export const MAX_PR_FILES = 3000;
+export const GITHUB_ISSUE_COMMENT_MAX_CHARS = 65536;
+export const COMMENT_TRUNCATION_NOTE =
+  '\n\n… _Comment truncated (GitHub 65,536 character limit). See the **job summary** for the full findings list._';
 export const WEB_FLOW_COMMITTER_LOGIN = 'web-flow';
 
 /**
@@ -273,8 +276,13 @@ export function isPullFileListTruncated(listedCount, changedFiles) {
 /**
  * @param {Finding[]} findings
  */
-export function formatFindingsForComment(findings) {
-  if (findings.length === 0) {
+/**
+ * @param {Finding[]} findings
+ * @param {{ truncatedCount?: number }} [opts]
+ */
+function buildFindingsCommentBody(findings, opts = {}) {
+  const truncatedCount = opts.truncatedCount ?? 0;
+  if (findings.length === 0 && truncatedCount === 0) {
     return `${COMMENT_MARKER}
 ### Agent config guard
 
@@ -289,13 +297,18 @@ No agent-config or high-risk workflow changes detected in this PR.`;
     })
     .join('\n');
 
-  const base = `${COMMENT_MARKER}
+  const truncateLine =
+    truncatedCount > 0
+      ? `\n\n_…and ${truncatedCount} more flagged item(s) omitted from this comment (see job summary)._`
+      : '';
+
+  return `${COMMENT_MARKER}
 ### Agent config guard — review required
 
 This PR touches files that can make AI agents or editors **run code automatically**, or changes third-party GitHub Actions references.
 
 **Flagged items:**
-${list}
+${list}${truncateLine}
 
 **What to review**
 - Session-start hooks (e.g. \`.cursor/environment.json\`, \`.claude/settings.json\`, \`.gemini/settings.json\`)
@@ -305,7 +318,35 @@ ${list}
 - Unpinned or non-allowlisted \`uses:\` action references in workflows
 
 **Override:** A maintainer who did **not** author or commit on this PR must add the \`${OVERRIDE_LABEL}\` label **after** the current head commit was first seen on GitHub (workflow run \`created_at\`). New pushes change the head SHA and invalidate an existing override until a maintainer labels again.`;
-  return base;
+}
+
+/**
+ * @param {string} body
+ */
+export function truncateIssueCommentBody(body) {
+  if (body.length <= GITHUB_ISSUE_COMMENT_MAX_CHARS) return body;
+  return `${body.slice(0, GITHUB_ISSUE_COMMENT_MAX_CHARS - COMMENT_TRUNCATION_NOTE.length)}${COMMENT_TRUNCATION_NOTE}`;
+}
+
+/**
+ * @param {Finding[]} findings
+ */
+export function formatFindingsForComment(findings) {
+  if (findings.length === 0) {
+    return buildFindingsCommentBody(findings);
+  }
+
+  for (let count = findings.length; count >= 0; count -= 1) {
+    const omitted = findings.length - count;
+    let body = buildFindingsCommentBody(findings.slice(0, count), {
+      truncatedCount: omitted > 0 ? omitted : 0,
+    });
+    body = truncateIssueCommentBody(body);
+    if (body.length <= GITHUB_ISSUE_COMMENT_MAX_CHARS) return body;
+  }
+  return truncateIssueCommentBody(
+    buildFindingsCommentBody([], { truncatedCount: findings.length }),
+  );
 }
 
 /**
@@ -354,7 +395,6 @@ export function getPullRequestFromEvent(event) {
  *     headSha: string,
  *     pullNumber: number,
  *     workflowId: string | number,
- *     maxCreatedAtExclusive?: string,
  *   ) => Promise<string | null>,
  * }} GuardDeps
  */
@@ -377,7 +417,7 @@ export function isForkPullRequest(pr, repository) {
   const headFull = pr.head?.repo?.full_name;
   const repoFull =
     repository.full_name ?? `${repository.owner.login}/${repository.name}`;
-  if (!headFull) return false;
+  if (!headFull) return true;
   return headFull !== repoFull;
 }
 
@@ -395,6 +435,28 @@ export async function runGuard(options) {
   const headSha = pr.head?.sha;
   const baseSha = pr.base?.sha;
   const changedFiles = pr.changed_files;
+
+  let livePr;
+  try {
+    livePr = await deps.getPullRequest(owner, repo, prNumber);
+  } catch (err) {
+    const msg = `Could not fetch pull request for head verification: ${err.message}`;
+    coreError(msg);
+    writeStepSummary(`### Agent config guard\n\n${msg}`);
+    return { outcome: 'failed', findings: [], error: msg };
+  }
+  const liveHeadSha = livePr?.head?.sha;
+  if (
+    !headSha ||
+    !liveHeadSha ||
+    headSha.toLowerCase() !== liveHeadSha.toLowerCase()
+  ) {
+    const msg =
+      'Event head SHA does not match the live pull request head; refusing to scan (fail closed).';
+    coreError(msg);
+    writeStepSummary(`### Agent config guard\n\n${msg}`);
+    return { outcome: 'failed', findings: [], error: msg };
+  }
 
   const extraPaths = parseCsvInput(inputs.extraPaths);
   const extraAllowlist = parseCsvInput(inputs.extraAllowlist);
@@ -704,6 +766,17 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
       return { valid: false, reason: 'head_mismatch' };
     }
 
+    let labelsNow;
+    try {
+      labelsNow = await deps.listLabelsOnIssue(owner, repo, pr.number);
+    } catch (err) {
+      coreWarning(`Could not list labels for override: ${err.message}`);
+      return { valid: false, reason: 'label' };
+    }
+    if (!labelsNow.some((l) => l.name === OVERRIDE_LABEL)) {
+      return { valid: false, reason: 'no_label' };
+    }
+
     const actorCheck = await validateOverrideActor(
       deps,
       owner,
@@ -743,18 +816,9 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
     return { valid: false, reason: 'workflow' };
   }
 
-  let earliestRunBeforeLabel;
-  let earliestRunAny;
+  let earliestRun;
   try {
-    earliestRunBeforeLabel = await deps.getEarliestPullRequestRunCreatedAtForHead(
-      owner,
-      repo,
-      headSha,
-      pr.number,
-      workflowId,
-      labelAt,
-    );
-    earliestRunAny = await deps.getEarliestPullRequestRunCreatedAtForHead(
+    earliestRun = await deps.getEarliestPullRequestRunCreatedAtForHead(
       owner,
       repo,
       headSha,
@@ -765,7 +829,7 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
     coreWarning(`Could not list workflow runs for head SHA: ${err.message}`);
     return { valid: false, reason: 'runs' };
   }
-  if (!earliestRunAny) return { valid: false, reason: 'runs' };
+  if (!earliestRun) return { valid: false, reason: 'runs' };
 
   const forcePushFloor = headRefForcePushTimelineFloor(events);
   if (!forcePushFloor.ok) {
@@ -778,19 +842,13 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
   }
 
   const headFirstSeen = computeHeadActivityFloor(
-    earliestRunBeforeLabel,
+    earliestRun,
     forcePushFloor.latest,
     reopenedFloor.latest,
   );
 
   if (!headFirstSeen) {
-    return {
-      valid: true,
-      by: labelActor,
-      sha: headSha,
-      role: actorCheck.role,
-      permission: actorCheck.permission,
-    };
+    return { valid: false, reason: 'stale' };
   }
 
   if (!isIsoAfter(labelAt, headFirstSeen)) {

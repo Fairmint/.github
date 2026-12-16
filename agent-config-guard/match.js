@@ -172,15 +172,43 @@ export function isWorkflowOrCompositeActionFile(filename) {
  * @param {string} workflowFilename
  * @param {string} usesValue
  */
-export function resolveLocalActionDirectory(workflowFilename, usesValue) {
+/**
+ * Resolve a local `uses: ./…` / `../…` path from the repository root (GitHub Actions semantics).
+ * @param {string} _workflowFilename
+ * @param {string} usesValue
+ */
+export function resolveLocalActionDirectory(_workflowFilename, usesValue) {
+  return normalizeRepoRelativeUsesPath(usesValue);
+}
+
+/**
+ * @param {string} usesValue
+ * @returns {string | null}
+ */
+export function normalizeRepoRelativeUsesPath(usesValue) {
   if (!usesValue.startsWith('./') && !usesValue.startsWith('../')) return null;
-  const wf = normalizeRepoPath(workflowFilename);
-  const slash = wf.lastIndexOf('/');
-  const wfDir = slash >= 0 ? wf.slice(0, slash) : '';
-  let rel = normalizeRepoPath(usesValue);
-  if (rel.startsWith('./')) rel = rel.slice(2);
-  const combined = wfDir ? `${wfDir}/${rel}` : rel;
-  return combined.replace(/\/+$/, '');
+  const parts = normalizeRepoPath(usesValue).split('/').filter((p) => p.length > 0);
+  /** @type {string[]} */
+  const stack = [];
+  for (const p of parts) {
+    if (p === '.') continue;
+    if (p === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(p);
+  }
+  return stack.join('/');
+}
+
+/**
+ * @param {string} usesValue
+ */
+export function isLocalReusableWorkflowRef(usesValue) {
+  const path = normalizeRepoRelativeUsesPath(usesValue);
+  if (!path) return false;
+  return /\.ya?ml$/i.test(path);
 }
 
 /**
@@ -220,24 +248,59 @@ function isRunBlockScalarStart(trimmedLine) {
  * @param {string} trimmedLine
  * @returns {boolean}
  */
+/**
+ * @param {string} inner
+ */
+function decodeYamlKeyUnicodeEscapes(inner) {
+  return inner.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
+    String.fromCharCode(parseInt(hex, 16)),
+  );
+}
+
+/**
+ * @param {string} rawKey
+ */
+function isObfuscatedUsesQuotedKey(rawKey) {
+  const trimmed = rawKey.trim();
+  if (!/^".*"$/.test(trimmed) && !/^'.*'$/.test(trimmed)) return false;
+  if (!/\\/.test(trimmed)) return false;
+  const inner = trimmed.slice(1, -1);
+  return decodeYamlKeyUnicodeEscapes(inner) === 'uses';
+}
+
+/**
+ * @param {string} rawKey
+ * @returns {{ key: string } | { nonPlain: true }}
+ */
+function unquotePlainYamlKey(rawKey) {
+  const trimmed = rawKey.trim();
+  if (/^".*"$/.test(trimmed) || /^'.*'$/.test(trimmed)) {
+    if (/\\/.test(trimmed)) return { nonPlain: true };
+    return { key: trimmed.slice(1, -1) };
+  }
+  return { key: trimmed };
+}
+
+/**
+ * @param {string} trimmedLine
+ * @returns {{ key: string } | { nonPlain: true } | null}
+ */
+function usesKeyFromLine(trimmedLine) {
+  const withoutBullet = trimmedLine.replace(/^-\s*/, '');
+  const m = withoutBullet.match(/^(.+?)\s*:\s*/);
+  if (!m) return null;
+  return unquotePlainYamlKey(m[1]);
+}
+
+/**
+ * @param {string} trimmedLine
+ * @returns {boolean}
+ */
 function usesLineHasNonPlainKey(trimmedLine) {
-  if (trimmedLine.includes('{') && trimmedLine.includes('}')) return false;
-  const keyPrefix = trimmedLine.split(':')[0] ?? '';
-  if (
-    (/^(?:-\s*)?["'][^"']*\\/.test(trimmedLine) && /uses/i.test(keyPrefix.replace(/\\/g, ''))) ||
-    /^(?:-\s*)?["'][^"']*\\u[0-9a-fA-F]{4}/.test(trimmedLine)
-  ) {
-    return true;
-  }
-  const keyMatch = trimmedLine.match(/^(?:-\s*)?(.+?)\s*:\s*/);
-  if (!keyMatch) return false;
-  const rawKey = keyMatch[1].trim();
-  if (!/uses/i.test(rawKey.replace(/["']/g, ''))) return false;
-  if (/^uses$/i.test(rawKey)) return false;
-  if (/^["']uses["']$/i.test(rawKey)) {
-    return /\\/.test(rawKey);
-  }
-  return true;
+  const parsed = usesKeyFromLine(trimmedLine);
+  if (!parsed || !('nonPlain' in parsed)) return false;
+  const rawKey = trimmedLine.match(/^(?:-\s*)?(.+?)\s*:\s*/)?.[1] ?? '';
+  return isObfuscatedUsesQuotedKey(rawKey);
 }
 
 /**
@@ -245,8 +308,20 @@ function usesLineHasNonPlainKey(trimmedLine) {
  * @returns {{ values: string[] } | { parseIssue: string } | null}
  */
 function parseFlowMappingUses(line) {
-  if (!line.includes('{') || !/(?:["']uses["']|uses)\s*:/i.test(line)) return null;
-  const re = /(?:["']uses["']|uses)\s*:\s*([^,}\n]+)/gi;
+  if (!line.includes('{') || !line.includes('}')) return null;
+
+  const quotedKeyRe = /["']([^"']*)["']\s*:/g;
+  let qm;
+  while ((qm = quotedKeyRe.exec(line)) !== null) {
+    const full = qm[0];
+    if (!/\\/.test(full)) continue;
+  const rawKey = full.slice(0, full.indexOf(':')).trim();
+    if (isObfuscatedUsesQuotedKey(rawKey)) {
+      return { parseIssue: 'uses key is not a plain uses reference (fail closed)' };
+    }
+  }
+
+  const re = /(?:^|[{,]\s*)(?:uses|["']uses["'])\s*:\s*([^,}\n]+)/gi;
   /** @type {string[]} */
   const values = [];
   let m;
@@ -255,13 +330,20 @@ function parseFlowMappingUses(line) {
     if (v) values.push(v);
   }
   if (values.length > 0) return { values };
-  return { parseIssue: 'flow mapping with uses could not be parsed confidently' };
+  if (/(?:^|[{,]\s*)(?:uses|["']uses["'])\s*:/i.test(line)) {
+    return { parseIssue: 'flow mapping with uses could not be parsed confidently' };
+  }
+  return null;
 }
 
 function parseUsesKeyOnLine(trimmedLine) {
   if (usesLineHasNonPlainKey(trimmedLine)) {
     return { unparseable: true };
   }
+  const keyInfo = usesKeyFromLine(trimmedLine);
+  if (!keyInfo || 'nonPlain' in keyInfo) return null;
+  if (keyInfo.key !== 'uses') return null;
+
   const patterns = [
     /^-\s*(?:["']uses["']|uses)\s*:\s*(.*)$/i,
     /^(?:["']uses["']|uses)\s*:\s*(.*)$/i,
@@ -306,12 +388,19 @@ function runKeyColumn(line) {
  * @param {string} content
  * @returns {{ hits: UsesHit[], confident: boolean }}
  */
+/**
+ * @param {string} content
+ */
+export function normalizeWorkflowYamlNewlines(content) {
+  return content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
 export function scanUsesInWorkflowContent(content) {
   /** @type {UsesHit[]} */
   const hits = [];
   if (content == null) return { hits, confident: false };
 
-  const lines = content.split('\n');
+  const lines = normalizeWorkflowYamlNewlines(content).split('\n');
   /** @type {{ line: number, indent: number } | null} */
   let pending = null;
   /** @type {{ indent: number } | null} */
@@ -421,7 +510,7 @@ export function scanUsesInWorkflowPatch(patch) {
   /** @type {{ indent: number } | null} */
   let runBlock = null;
 
-  for (const line of patch.split('\n')) {
+  for (const line of normalizeWorkflowYamlNewlines(patch).split('\n')) {
     if (line.startsWith('@@')) {
       const m = line.match(/\+(\d+)(?:,(\d+))?/);
       if (m) newLine = Number(m[1]) - 1;
@@ -626,6 +715,7 @@ export async function flagLocalActionUsesInWorkflow(
   const scan = scanUsesInWorkflowContent(headContent);
   for (const hit of scan.hits) {
     if (hit.parseIssue || !hit.value?.startsWith('./')) continue;
+    if (isLocalReusableWorkflowRef(hit.value)) continue;
     const actionDir = resolveLocalActionDirectory(file.filename, hit.value);
     if (!actionDir) continue;
     const manifests = localActionManifestCandidates(actionDir);

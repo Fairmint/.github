@@ -69,8 +69,9 @@ describe('evaluateOverride commit verification', () => {
       listPullCommits: async () => commits,
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
       listTimelineEvents: async () => [],
+      listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
       getPullRequest: async () => ({ head: { sha: HEAD } }),
-      getEarliestPullRequestRunCreatedAtForHead: async () => '2026-12-16T12:00:00Z',
+      getEarliestPullRequestRunCreatedAtForHead: async () => '2026-12-16T12:00:00',
       listIssueComments: async () => [],
     };
   }

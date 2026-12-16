@@ -80,6 +80,7 @@ describe('evaluateOverride', () => {
       listPullCommits: async () => [],
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
       listIssueComments: async () => [],
+      listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
       getPullRequest: async () => ({ head: { sha: HEAD_SHA } }),
       getEarliestPullRequestRunCreatedAtForHead: async () => '2026-01-01T00:00:00Z',
       listTimelineEvents: async () => [],

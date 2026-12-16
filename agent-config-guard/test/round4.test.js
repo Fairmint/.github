@@ -168,6 +168,7 @@ describe('override timeline vs head first seen', () => {
       listPullCommits: async () => [],
       getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
       listTimelineEvents: async () => timeline,
+      listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
       getPullRequest: async () => ({ head: { sha: HEAD } }),
       getEarliestPullRequestRunCreatedAtForHead: async () => runsAt,
       listIssueComments: async () => [],
