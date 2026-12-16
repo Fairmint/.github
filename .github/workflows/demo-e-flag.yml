@@ -1,0 +1,7 @@
+name: Demo E workflow
+on: workflow_dispatch
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: someorg/someaction@v1
