@@ -21,6 +21,7 @@ import {
   runGuard,
 } from '../run-guard.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
+import { createGithubClient } from '../github-api.js';
 
 const owners = buildAllowlistedOwners([]);
 const wfOpts = { allowlistedOwners: owners, requireShaForAllowlisted: false };
@@ -162,9 +163,11 @@ describe('M1 case-insensitive and nested guarded paths', () => {
   });
 });
 
-describe('M3 setup.js size on renamed files', () => {
-  it('measures renamed setup.js', () => {
-    assert.equal(shouldMeasureSetupJsSize('scripts/setup.js', 'renamed'), true);
+describe('M3 setup.js size on renamed copied and changed files', () => {
+  it('measures renamed copied and changed setup.js', () => {
+    for (const status of ['renamed', 'copied', 'changed']) {
+      assert.equal(shouldMeasureSetupJsSize('scripts/setup.js', status), true, status);
+    }
   });
 });
 
@@ -212,6 +215,55 @@ describe('L1 guard comment ownership', () => {
       }),
       true,
     );
+  });
+});
+
+describe('L2 paginate issue comments and labels', () => {
+  it('requests multiple API pages until a short page is returned', async () => {
+    const originalFetch = globalThis.fetch;
+    /** @type {string[]} */
+    const urls = [];
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      urls.push(url);
+      const page = new URL(url).searchParams.get('page') ?? '1';
+      if (url.includes('/issues/1/comments?')) {
+        if (page === '1') {
+          return new Response(JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ id: i }))), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify([{ id: 100 }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/issues/1/labels?')) {
+        if (page === '1') {
+          return new Response(
+            JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ name: `l${i}` }))),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify([{ name: 'l100' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    try {
+      const client = createGithubClient('test-token');
+      const comments = await client.listIssueComments('o', 'r', 1);
+      const labels = await client.listLabelsOnIssue('o', 'r', 1);
+      assert.equal(comments.length, 101);
+      assert.equal(labels.length, 101);
+      assert.ok(urls.some((u) => u.includes('comments') && u.includes('page=2')));
+      assert.ok(urls.some((u) => u.includes('labels') && u.includes('page=2')));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

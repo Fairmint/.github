@@ -38,7 +38,7 @@ export function setOutput(name, value) {
   const file = process.env.GITHUB_OUTPUT;
   if (!file) return;
   const safe = String(value).replace(/\n/g, '%0A');
-  appendFileSync(file, `${safe}\n`);
+  appendFileSync(file, `${name}=${safe}\n`);
 }
 
 /**
