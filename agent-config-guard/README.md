@@ -90,11 +90,13 @@ Label: `agent-config-reviewed`. The sticky PR comment is **display only**; overr
 
 Missing timeline, PR-scoped runs, or permissions data → **fail closed**.
 
-On `synchronize`, the action **removes** `agent-config-reviewed`; if removal fails (including fork read-only tokens), the **job fails** so a stale label cannot linger when cleanup was skipped.
+On `pull_request` **`synchronize`** and **`reopened`**, the action clears a stale `agent-config-reviewed` label: it **lists** issue labels first and calls **DELETE only when the label is present**. A **404** from DELETE is treated as success (already removed). **403**, **5xx**, or other errors when the label was present **fail the job**. A clean PR with no override label does not call DELETE and does not fail.
+
+`head_ref_force_pushed` timeline events **must** include `created_at`; otherwise override validation **fails closed**.
 
 ### Fork PRs
 
-Pull requests whose **head branch lives on a fork** (`pull_request.head.repo.full_name` ≠ `github.repository`) **cannot be overridden** by this action (fail closed). Use a branch on the base repo instead. `GITHUB_TOKEN` on fork-originated workflows is also read-only for comment/label writes; synchronize label removal **fails the job** on 403.
+Pull requests whose **head branch lives on a fork** (`pull_request.head.repo.full_name` ≠ `github.repository`) **cannot be overridden** by this action (fail closed). Use a branch on the base repo instead. Label **listing** still runs on fork PRs; without `agent-config-reviewed` present, synchronize/reopened does not attempt DELETE (so a read-only token does not fail the job). If the override label **is** present, DELETE may 403 and the job **fails**.
 
 ## Permissions
 

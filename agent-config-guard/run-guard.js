@@ -368,16 +368,21 @@ export async function runGuard(options) {
     },
   });
 
-  if (eventName === 'pull_request' && event.action === 'synchronize') {
-    try {
-      await deps.removeLabelFromIssue(owner, repo, prNumber, OVERRIDE_LABEL);
-    } catch (err) {
-      const msg = isPermissionError(err)
-        ? `Could not remove stale ${OVERRIDE_LABEL} label on synchronize (insufficient permissions).`
-        : `Could not remove stale ${OVERRIDE_LABEL} label on synchronize: ${err.message}`;
-      coreError(msg);
-      writeStepSummary(`### Agent config guard\n\n${msg}`);
-      return { outcome: 'failed', findings, error: msg };
+  const shouldClearOverrideLabel =
+    eventName === 'pull_request' &&
+    (event.action === 'synchronize' || event.action === 'reopened');
+  if (shouldClearOverrideLabel) {
+    const removalError = await tryClearStaleOverrideLabel(
+      deps,
+      owner,
+      repo,
+      prNumber,
+      event.action,
+    );
+    if (removalError) {
+      coreError(removalError);
+      writeStepSummary(`### Agent config guard\n\n${removalError}`);
+      return { outcome: 'failed', findings, error: removalError };
     }
   }
 
@@ -533,17 +538,28 @@ export function findLatestOverrideLabelEvent(events) {
 
 /**
  * @param {object[]} events
- * @returns {string | null}
+ * @returns {{ ok: true, latest: string | null } | { ok: false }}
  */
-export function findLatestHeadRefForcePushedCreatedAt(events) {
+export function headRefForcePushTimelineFloor(events) {
   /** @type {string | null} */
   let latest = null;
   for (const ev of events) {
-    if (ev.event === 'head_ref_force_pushed' && typeof ev.created_at === 'string') {
-      if (!latest || ev.created_at > latest) latest = ev.created_at;
+    if (ev.event !== 'head_ref_force_pushed') continue;
+    if (typeof ev.created_at !== 'string' || ev.created_at.length === 0) {
+      return { ok: false };
     }
+    if (!latest || ev.created_at > latest) latest = ev.created_at;
   }
-  return latest;
+  return { ok: true, latest };
+}
+
+/**
+ * @param {object[]} events
+ * @returns {string | null}
+ */
+export function findLatestHeadRefForcePushedCreatedAt(events) {
+  const result = headRefForcePushTimelineFloor(events);
+  return result.ok ? result.latest : null;
 }
 
 /**
@@ -653,10 +669,12 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
   }
   if (!earliestRun) return { valid: false, reason: 'runs' };
 
-  const headFirstSeen = computeHeadActivityFloor(
-    earliestRun,
-    findLatestHeadRefForcePushedCreatedAt(events),
-  );
+  const forcePushFloor = headRefForcePushTimelineFloor(events);
+  if (!forcePushFloor.ok) {
+    return { valid: false, reason: 'force_push_timeline' };
+  }
+
+  const headFirstSeen = computeHeadActivityFloor(earliestRun, forcePushFloor.latest);
 
   if (!isIsoAfter(labelAt, headFirstSeen)) {
     return { valid: false, reason: 'stale' };
@@ -782,4 +800,46 @@ async function safeRemoveLabel(deps, owner, repo, issueNumber, name) {
 function isPermissionError(err) {
   const status = /** @type {{ status?: number }} */ (err).status;
   return status === 403 || status === 401;
+}
+
+export function isNotFoundError(err) {
+  return /** @type {{ status?: number }} */ (err).status === 404;
+}
+
+/**
+ * @param {GuardDeps} deps
+ * @param {string} owner
+ * @param {string} repo
+ * @param {number} issueNumber
+ * @param {string} eventAction `synchronize` or `reopened`
+ * @returns {Promise<string | null>} error message when removal failed, else null
+ */
+export async function tryClearStaleOverrideLabel(
+  deps,
+  owner,
+  repo,
+  issueNumber,
+  eventAction,
+) {
+  let labels;
+  try {
+    labels = await deps.listLabelsOnIssue(owner, repo, issueNumber);
+  } catch (err) {
+    return `Could not list labels before clearing ${OVERRIDE_LABEL}: ${err.message}`;
+  }
+  if (!labels.some((l) => l.name === OVERRIDE_LABEL)) {
+    return null;
+  }
+
+  const onAction = eventAction === 'reopened' ? 'reopened' : 'synchronize';
+  try {
+    await deps.removeLabelFromIssue(owner, repo, issueNumber, OVERRIDE_LABEL);
+    return null;
+  } catch (err) {
+    if (isNotFoundError(err)) return null;
+    if (isPermissionError(err)) {
+      return `Could not remove stale ${OVERRIDE_LABEL} label on ${onAction} (insufficient permissions).`;
+    }
+    return `Could not remove stale ${OVERRIDE_LABEL} label on ${onAction}: ${err.message}`;
+  }
 }

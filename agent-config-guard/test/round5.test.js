@@ -10,7 +10,9 @@ import {
   computeHeadActivityFloor,
   evaluateOverride,
   findLatestHeadRefForcePushedCreatedAt,
+  headRefForcePushTimelineFloor,
   runGuard,
+  tryClearStaleOverrideLabel,
 } from '../run-guard.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
 
@@ -262,8 +264,38 @@ describe('workflow_id filter on actions runs', () => {
   });
 });
 
-describe('synchronize label removal hard fail', () => {
-  it('fails when override label cannot be removed on synchronize', async () => {
+function apiError(status, message) {
+  const err = new Error(message);
+  /** @type {Error & { status: number }} */ (err).status = status;
+  return err;
+}
+
+function cleanPrRunDeps(overrides = {}) {
+  return {
+    listPullFiles: async () => [],
+    listPullCommits: async () => [],
+    getBlobSize: async () => null,
+    getFileContent: async () => null,
+    listTimelineEvents: async () => [],
+    getCollaboratorPermission: async () => ({ role_name: 'admin' }),
+    listIssueComments: async () => [],
+    createIssueComment: async () => {},
+    updateIssueComment: async () => {},
+    listLabelsOnIssue: async () => [],
+    addLabelsToIssue: async () => {},
+    removeLabelFromIssue: async () => {},
+    ensureLabelExists: async () => {},
+    getPullRequest: async () => ({ head: { sha: HEAD } }),
+    getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+    ...overrides,
+  };
+}
+
+describe('override label cleanup on synchronize and reopened', () => {
+  const repo = { owner: { login: 'o' }, name: 'r', full_name: 'o/r' };
+
+  it('synchronize with no override label skips DELETE and passes', async () => {
+    let overrideDeleteCalled = false;
     const result = await runGuard({
       event: {
         action: 'synchronize',
@@ -276,29 +308,191 @@ describe('synchronize label removal hard fail', () => {
         },
       },
       eventName: 'pull_request',
-      repository: { owner: { login: 'o' }, name: 'r', full_name: 'o/r' },
+      repository: repo,
       inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
-      deps: {
-        listPullFiles: async () => [],
-        listPullCommits: async () => [],
-        getBlobSize: async () => null,
-        getFileContent: async () => null,
-        listTimelineEvents: async () => [],
-        getCollaboratorPermission: async () => ({ role_name: 'admin' }),
-        listIssueComments: async () => [],
-        createIssueComment: async () => {},
-        updateIssueComment: async () => {},
-        listLabelsOnIssue: async () => [],
-        addLabelsToIssue: async () => {},
-        removeLabelFromIssue: async () => {
-          throw new Error('label api down');
+      deps: cleanPrRunDeps({
+        removeLabelFromIssue: async (_o, _r, _n, label) => {
+          if (label === OVERRIDE_LABEL) overrideDeleteCalled = true;
         },
-        ensureLabelExists: async () => {},
-        getPullRequest: async () => ({ head: { sha: HEAD } }),
-        getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+      }),
+    });
+    assert.equal(overrideDeleteCalled, false);
+    assert.equal(result.outcome, 'pass');
+  });
+
+  it('DELETE 404 on synchronize when label listed passes', async () => {
+    const msg = await tryClearStaleOverrideLabel(
+      cleanPrRunDeps({
+        listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
+        removeLabelFromIssue: async () => {
+          throw apiError(404, 'Label not found');
+        },
+      }),
+      'o',
+      'r',
+      1,
+      'synchronize',
+    );
+    assert.equal(msg, null);
+  });
+
+  it('DELETE 403 on synchronize when label present fails', async () => {
+    const msg = await tryClearStaleOverrideLabel(
+      cleanPrRunDeps({
+        listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
+        removeLabelFromIssue: async () => {
+          throw apiError(403, 'Forbidden');
+        },
+      }),
+      'o',
+      'r',
+      1,
+      'synchronize',
+    );
+    assert.match(msg ?? '', /insufficient permissions/);
+  });
+
+  it('DELETE 500 on synchronize when label present fails', async () => {
+    const msg = await tryClearStaleOverrideLabel(
+      cleanPrRunDeps({
+        listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
+        removeLabelFromIssue: async () => {
+          throw apiError(500, 'Internal error');
+        },
+      }),
+      'o',
+      'r',
+      1,
+      'synchronize',
+    );
+    assert.match(msg ?? '', /remove stale/);
+    const result = await runGuard({
+      event: {
+        action: 'synchronize',
+        pull_request: {
+          number: 1,
+          user: { login: 'a' },
+          head: { sha: HEAD, repo: { full_name: 'o/r' } },
+          base: { sha: 'b' },
+          changed_files: 0,
+        },
       },
+      eventName: 'pull_request',
+      repository: repo,
+      inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
+      deps: cleanPrRunDeps({
+        listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
+        removeLabelFromIssue: async () => {
+          throw apiError(500, 'Internal error');
+        },
+      }),
     });
     assert.equal(result.outcome, 'failed');
-    assert.match(result.error ?? '', /remove stale/);
+  });
+
+  it('fork PR with no override label passes synchronize cleanup', async () => {
+    let overrideDeleteCalled = false;
+    const result = await runGuard({
+      event: {
+        action: 'synchronize',
+        pull_request: {
+          number: 1,
+          user: { login: 'a' },
+          head: { sha: HEAD, repo: { full_name: 'fork/r' } },
+          base: { sha: 'b' },
+          changed_files: 0,
+        },
+      },
+      eventName: 'pull_request',
+      repository: repo,
+      inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
+      deps: cleanPrRunDeps({
+        removeLabelFromIssue: async (_o, _r, _n, label) => {
+          if (label === OVERRIDE_LABEL) {
+            overrideDeleteCalled = true;
+            throw apiError(403, 'would fail if called');
+          }
+        },
+      }),
+    });
+    assert.equal(overrideDeleteCalled, false);
+    assert.equal(result.outcome, 'pass');
+  });
+
+  it('reopened removes override label when present', async () => {
+    let removed = false;
+    const result = await runGuard({
+      event: {
+        action: 'reopened',
+        pull_request: {
+          number: 1,
+          user: { login: 'a' },
+          head: { sha: HEAD, repo: { full_name: 'o/r' } },
+          base: { sha: 'b' },
+          changed_files: 0,
+        },
+      },
+      eventName: 'pull_request',
+      repository: repo,
+      inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
+      deps: cleanPrRunDeps({
+        listLabelsOnIssue: async () => [{ name: OVERRIDE_LABEL }],
+        removeLabelFromIssue: async (_o, _r, _n, label) => {
+          if (label === OVERRIDE_LABEL) removed = true;
+        },
+      }),
+    });
+    assert.equal(removed, true);
+    assert.equal(result.outcome, 'pass');
+  });
+});
+
+describe('head_ref_force_pushed timeline', () => {
+  const repo = { owner: { login: 'o' }, name: 'r', full_name: 'o/r' };
+  const pr = {
+    number: 1,
+    user: { login: 'author' },
+    head: { sha: HEAD, repo: { full_name: 'o/r' } },
+  };
+
+  it('head_ref_force_pushed without created_at fails closed', () => {
+    const floor = headRefForcePushTimelineFloor([
+      { event: 'head_ref_force_pushed' },
+    ]);
+    assert.equal(floor.ok, false);
+  });
+
+  it('evaluateOverride rejects when force-push event lacks created_at', async () => {
+    const result = await evaluateOverride(
+      {
+        listPullCommits: async () => [],
+        getCollaboratorPermission: async () => ({ role_name: 'maintain' }),
+        listTimelineEvents: async () => [
+          {
+            event: 'labeled',
+            label: { name: OVERRIDE_LABEL },
+            actor: { login: 'maint' },
+            created_at: LABEL_AFTER,
+          },
+          { event: 'head_ref_force_pushed' },
+        ],
+        getPullRequest: async () => ({ head: { sha: HEAD } }),
+        getEarliestPullRequestRunCreatedAtForHead: async () => HEAD_PUSH_SEEN,
+        listIssueComments: async () => [],
+      },
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'reopened',
+        repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
+      },
+    );
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'force_push_timeline');
   });
 });
