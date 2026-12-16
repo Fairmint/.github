@@ -19,6 +19,7 @@ const HEAD = 'a'.repeat(40);
 const HEAD_PUSH_SEEN = '2026-12-16T18:00:00Z';
 const LABEL_AFTER = '2026-12-16T19:00:00Z';
 const LABEL_BEFORE = '2026-12-16T17:00:00Z';
+const GUARD_WORKFLOW_ID = 456942493;
 
 function wfFile(headYaml, baseYaml = '') {
   return flagUsesFromWorkflowFile(
@@ -147,6 +148,7 @@ describe('foreign github-actions bot comment', () => {
         eventName: 'pull_request',
         eventAction: 'synchronize',
         repository: { owner: { login: 'o' }, name: 'r', full_name: 'o/r' },
+        currentWorkflowId: GUARD_WORKFLOW_ID,
       },
     );
     assert.equal(result.valid, false);
@@ -204,6 +206,7 @@ describe('override timeline vs head first seen', () => {
         eventName: 'pull_request',
         eventAction: 'synchronize',
         repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
       },
     );
     assert.equal(result.valid, false);
@@ -229,6 +232,7 @@ describe('override timeline vs head first seen', () => {
         eventName: 'pull_request',
         eventAction: 'synchronize',
         repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
       },
     );
     assert.equal(result.valid, true);
@@ -253,6 +257,7 @@ describe('override timeline vs head first seen', () => {
         eventName: 'pull_request',
         eventAction: 'synchronize',
         repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
       },
     );
     assert.equal(result.valid, false);
@@ -280,6 +285,7 @@ describe('override timeline vs head first seen', () => {
         eventName: 'pull_request',
         eventAction: 'synchronize',
         repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
       },
     );
     assert.equal(result.valid, false);

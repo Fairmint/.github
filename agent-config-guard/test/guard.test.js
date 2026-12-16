@@ -232,6 +232,7 @@ describe('runGuard integration with injected deps', () => {
       event: { action: 'synchronize', pull_request: baseEvent.pull_request },
       eventName: 'pull_request',
       repository: repo,
+      currentWorkflowId: 456942493,
       inputs: { extraAllowlist: '', extraPaths: '', requireShaForAllowlisted: false },
       deps,
     });

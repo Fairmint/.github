@@ -85,7 +85,7 @@ Label: `agent-config-reviewed`. The sticky PR comment is **display only**; overr
 
 **On all other events** (for example `synchronize`, `reopened`): override is valid only when the label is present, the **latest** timeline `labeled` event for that label is from an eligible actor, and that event’s `created_at` is **strictly after** “head activity” for the current `head.sha`:
 
-- Earliest GitHub Actions `pull_request` workflow run for **this PR number** and head SHA (optionally limited to this workflow via `GITHUB_WORKFLOW_ID`).
+- Earliest GitHub Actions `pull_request` workflow run for **this PR number**, head SHA, and **this guard workflow** (the run’s `workflow_id` is read from `GET /repos/{owner}/{repo}/actions/runs/{GITHUB_RUN_ID}` at job start; missing or failed lookup → override fails closed).
 - Compared against the **later** of that run’s `created_at` and the latest timeline `head_ref_force_pushed` `created_at` for the PR.
 
 Missing timeline, PR-scoped runs, or permissions data → **fail closed**.

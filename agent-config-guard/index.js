@@ -40,6 +40,24 @@ async function main() {
   }
 
   const client = createGithubClient(token);
+  const owner = repository.owner.login;
+  const repoName = repository.name;
+
+  /** @type {string | number | null} */
+  let currentWorkflowId = null;
+  const githubRunId = process.env.GITHUB_RUN_ID;
+  if (githubRunId && /^\d+$/.test(githubRunId)) {
+    try {
+      const currentRun = await client.getWorkflowRun(owner, repoName, githubRunId);
+      const workflowId = currentRun?.workflow_id;
+      if (workflowId != null && workflowId !== '') {
+        currentWorkflowId = workflowId;
+      }
+    } catch {
+      currentWorkflowId = null;
+    }
+  }
+
   const deps = {
     listPullFiles: client.listPullFiles.bind(client),
     listPullCommits: client.listPullCommits.bind(client),
@@ -63,7 +81,7 @@ async function main() {
     event,
     eventName,
     repository,
-    workflowId: process.env.GITHUB_WORKFLOW_ID,
+    currentWorkflowId,
     inputs: {
       extraAllowlist: readInput('extra-allowlist', ''),
       extraPaths: readInput('extra-paths', ''),

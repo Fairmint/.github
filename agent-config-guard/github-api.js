@@ -17,6 +17,32 @@ export function workflowRunMatchesPullRequest(run, pullNumber, headSha) {
 }
 
 /**
+ * @param {object[]} runs
+ * @param {number} pullNumber
+ * @param {string} headSha
+ * @param {string | number} workflowId
+ * @returns {string | null}
+ */
+export function earliestPullRequestWorkflowRunCreatedAt(
+  runs,
+  pullNumber,
+  headSha,
+  workflowId,
+) {
+  if (workflowId == null || workflowId === '') return null;
+  /** @type {string | null} */
+  let earliest = null;
+  for (const run of runs) {
+    if (String(run.workflow_id) !== String(workflowId)) continue;
+    if (!workflowRunMatchesPullRequest(run, pullNumber, headSha)) continue;
+    if (typeof run.created_at === 'string' && (!earliest || run.created_at < earliest)) {
+      earliest = run.created_at;
+    }
+  }
+  return earliest;
+}
+
+/**
  * @param {string} token
  */
 export function createGithubClient(token) {
@@ -162,12 +188,21 @@ export function createGithubClient(token) {
     },
 
     /**
-     * Earliest `pull_request` workflow run for this PR + head SHA (paginated).
+     * @param {string} owner
+     * @param {string} repo
+     * @param {string | number} runId
+     */
+    async getWorkflowRun(owner, repo, runId) {
+      return request(`/repos/${owner}/${repo}/actions/runs/${runId}`);
+    },
+
+    /**
+     * Earliest `pull_request` workflow run for this PR, head SHA, and workflow (paginated).
      * @param {string} owner
      * @param {string} repo
      * @param {string} headSha
      * @param {number} pullNumber
-     * @param {string | number | undefined} workflowId when set (GITHUB_WORKFLOW_ID), only this workflow counts
+     * @param {string | number} workflowId
      */
     async getEarliestPullRequestRunCreatedAtForHead(
       owner,
@@ -185,18 +220,17 @@ export function createGithubClient(token) {
         );
         const runs = data?.workflow_runs;
         if (!Array.isArray(runs) || runs.length === 0) break;
-        for (const run of runs) {
-          if (
-            workflowId != null &&
-            workflowId !== '' &&
-            String(run.workflow_id) !== String(workflowId)
-          ) {
-            continue;
-          }
-          if (!workflowRunMatchesPullRequest(run, pullNumber, headSha)) continue;
-          if (typeof run.created_at === 'string' && (!earliest || run.created_at < earliest)) {
-            earliest = run.created_at;
-          }
+        const pageEarliest = earliestPullRequestWorkflowRunCreatedAt(
+          runs,
+          pullNumber,
+          headSha,
+          workflowId,
+        );
+        if (
+          pageEarliest &&
+          (!earliest || pageEarliest < earliest)
+        ) {
+          earliest = pageEarliest;
         }
         if (runs.length < 100) break;
         page += 1;

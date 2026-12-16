@@ -291,7 +291,7 @@ export function getPullRequestFromEvent(event) {
  *     repo: string,
  *     headSha: string,
  *     pullNumber: number,
- *     workflowId?: string | number,
+ *     workflowId: string | number,
  *   ) => Promise<string | null>,
  * }} GuardDeps
  */
@@ -303,7 +303,7 @@ export function getPullRequestFromEvent(event) {
  *   repository: { owner: { login: string }, name: string },
  *   inputs: { extraAllowlist: string, extraPaths: string, requireShaForAllowlisted: boolean },
  *   deps: GuardDeps,
- *   workflowId?: string | number,
+ *   currentWorkflowId?: string | number | null,
  * }} options
  */
 /**
@@ -319,7 +319,7 @@ export function isForkPullRequest(pr, repository) {
 }
 
 export async function runGuard(options) {
-  const { event, eventName, repository, inputs, deps, workflowId } = options;
+  const { event, eventName, repository, inputs, deps, currentWorkflowId } = options;
   const pr = getPullRequestFromEvent(event);
   if (!pr) {
     writeStepSummary('### Agent config guard\n\nSkipped: not a `pull_request` event.');
@@ -398,7 +398,7 @@ export async function runGuard(options) {
       eventLabelName: event.label?.name,
       senderLogin: event.sender?.login,
       repository,
-      workflowId,
+      currentWorkflowId,
     });
   }
 
@@ -570,7 +570,7 @@ export function computeHeadActivityFloor(earliestRunCreatedAt, forcePushedCreate
  *   eventLabelName?: string,
  *   senderLogin?: string,
  *   repository?: { owner: { login: string }, name: string, full_name?: string },
- *   workflowId?: string | number,
+ *   currentWorkflowId?: string | number | null,
  * }} [options]
  */
 export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
@@ -633,6 +633,11 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
   const actorCheck = await validateOverrideActor(deps, owner, repo, pr, labelActor);
   if (!actorCheck.valid) return { valid: false, reason: actorCheck.reason ?? 'invalid' };
 
+  const workflowId = options.currentWorkflowId;
+  if (workflowId == null || workflowId === '') {
+    return { valid: false, reason: 'workflow' };
+  }
+
   let earliestRun;
   try {
     earliestRun = await deps.getEarliestPullRequestRunCreatedAtForHead(
@@ -640,7 +645,7 @@ export async function evaluateOverride(deps, owner, repo, pr, options = {}) {
       repo,
       headSha,
       pr.number,
-      options.workflowId,
+      workflowId,
     );
   } catch (err) {
     coreWarning(`Could not list workflow runs for head SHA: ${err.message}`);

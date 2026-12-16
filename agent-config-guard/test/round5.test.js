@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { workflowRunMatchesPullRequest } from '../github-api.js';
+import {
+  earliestPullRequestWorkflowRunCreatedAt,
+  workflowRunMatchesPullRequest,
+} from '../github-api.js';
 import { flagUsesFromWorkflowFile } from '../match.js';
 import {
   OVERRIDE_LABEL,
@@ -19,6 +22,8 @@ const EARLY_RUN = '2026-12-16T10:00:00Z';
 const HEAD_PUSH_SEEN = '2026-12-16T18:00:00Z';
 const LABEL_AFTER = '2026-12-16T19:00:00Z';
 const FORCE_PUSH = '2026-12-16T20:00:00Z';
+const GUARD_WORKFLOW_ID = 456942493;
+const OTHER_WORKFLOW_ID = 999001;
 
 function wfFile(headYaml, baseYaml = '') {
   return flagUsesFromWorkflowFile(
@@ -163,6 +168,7 @@ describe('override head activity floor (round5 G2)', () => {
         eventName: 'pull_request',
         eventAction: 'reopened',
         repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
       },
     );
     assert.equal(result.valid, false);
@@ -191,10 +197,68 @@ describe('override head activity floor (round5 G2)', () => {
         eventName: 'pull_request',
         eventAction: 'synchronize',
         repository: repo,
+        currentWorkflowId: GUARD_WORKFLOW_ID,
       },
     );
     assert.equal(result.valid, false);
     assert.equal(result.reason, 'runs');
+  });
+
+  it('missing currentWorkflowId fails closed on timeline override', async () => {
+    const result = await evaluateOverride(
+      deps(
+        [
+          {
+            event: 'labeled',
+            label: { name: OVERRIDE_LABEL },
+            actor: { login: 'maint' },
+            created_at: LABEL_AFTER,
+          },
+        ],
+        HEAD_PUSH_SEEN,
+      ),
+      'o',
+      'r',
+      pr,
+      {
+        hasOverrideLabel: true,
+        headSha: HEAD,
+        eventName: 'pull_request',
+        eventAction: 'synchronize',
+        repository: repo,
+        currentWorkflowId: null,
+      },
+    );
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'workflow');
+  });
+});
+
+describe('workflow_id filter on actions runs', () => {
+  const prNumber = 1;
+
+  function runRow(workflowId, createdAt) {
+    return {
+      event: 'pull_request',
+      head_sha: HEAD,
+      workflow_id: workflowId,
+      pull_requests: [{ number: prNumber }],
+      created_at: createdAt,
+    };
+  }
+
+  it('ignores earlier pull_request run from a different workflow_id', () => {
+    const runs = [
+      runRow(OTHER_WORKFLOW_ID, EARLY_RUN),
+      runRow(GUARD_WORKFLOW_ID, HEAD_PUSH_SEEN),
+    ];
+    const at = earliestPullRequestWorkflowRunCreatedAt(
+      runs,
+      prNumber,
+      HEAD,
+      GUARD_WORKFLOW_ID,
+    );
+    assert.equal(at, HEAD_PUSH_SEEN);
   });
 });
 
