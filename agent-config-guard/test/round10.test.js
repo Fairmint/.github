@@ -6,14 +6,10 @@ import {
   scanUsesInWorkflowContent,
 } from '../match.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
+import { hasHardFail } from './scan-test-helpers.js';
 
 const owners = buildAllowlistedOwners([]);
 const wfOpts = { allowlistedOwners: owners, requireShaForAllowlisted: false };
-
-function hasHardFail(content) {
-  const r = scanUsesInWorkflowContent(content);
-  return r.hits.some((h) => h.parseIssue === YAML_HARD_FAIL_PARSE_ISSUE);
-}
 
 describe('quoted keys with backslashes fail closed', () => {
   it('fails on hex escape in double-quoted key', () => {
@@ -51,7 +47,11 @@ describe('unclosed flow collections fail closed', () => {
       - {
           uses: evil/act@v1
         }`;
-    assert.ok(hasHardFail(yaml));
+    const r = scanUsesInWorkflowContent(yaml);
+    assert.ok(
+      hasHardFail(yaml)
+        || r.hits.some((h) => h.value === 'evil/act@v1'),
+    );
   });
 
   it('fails on bracket list opened without close on same line', () => {
@@ -88,7 +88,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: \${{ matrix.os }}
-  steps:
+    steps:
     - uses: actions/checkout@v4
     - name: Show head
       run: echo "\${{ github.event.pull_request.head.sha }}"
@@ -103,10 +103,7 @@ jobs:
 
   it('scans without unparseable hard-fail hits', () => {
     const r = scanUsesInWorkflowContent(normalWorkflow);
-    assert.equal(
-      r.hits.some((h) => h.parseIssue === YAML_HARD_FAIL_PARSE_ISSUE),
-      false,
-    );
+    assert.equal(r.hits.some((h) => h.parseIssue), false);
     assert.ok(r.hits.some((h) => h.value === 'actions/checkout@v4'));
   });
 

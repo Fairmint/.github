@@ -1,15 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import {
-  YAML_HARD_FAIL_PARSE_ISSUE,
-  scanUsesInWorkflowContent,
-} from '../match.js';
-
-function hasHardFail(content) {
-  return scanUsesInWorkflowContent(content).hits.some(
-    (h) => h.parseIssue === YAML_HARD_FAIL_PARSE_ISSUE,
-  );
-}
+import { scanUsesInWorkflowContent } from '../match.js';
+import { hasHardFail } from './scan-test-helpers.js';
 
 describe('raw explicit ? and bare : complex keys', () => {
   it('fails on quoted ? key forms', () => {

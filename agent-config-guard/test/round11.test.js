@@ -1,20 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import {
-  YAML_HARD_FAIL_PARSE_ISSUE,
-  flagUsesFromWorkflowFile,
-  scanUsesInWorkflowContent,
-} from '../match.js';
+import { flagUsesFromWorkflowFile, scanUsesInWorkflowContent } from '../match.js';
 import { buildAllowlistedOwners } from '../run-guard.js';
+import { hasHardFail } from './scan-test-helpers.js';
 
 const owners = buildAllowlistedOwners([]);
 const wfOpts = { allowlistedOwners: owners, requireShaForAllowlisted: false };
-
-function hasHardFail(content) {
-  return scanUsesInWorkflowContent(content).hits.some(
-    (h) => h.parseIssue === YAML_HARD_FAIL_PARSE_ISSUE,
-  );
-}
 
 describe('any-key block scalar skip', () => {
   it('ignores hard-fail patterns inside script: | body', () => {

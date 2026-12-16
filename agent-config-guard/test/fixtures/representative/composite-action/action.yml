@@ -1,0 +1,21 @@
+name: Representative composite
+description: Composite with run steps
+runs:
+  using: composite
+  steps:
+    - name: Composite prep
+      run: echo "composite"
+      shell: bash
+    - uses: actions/checkout@v4
+    - name: Nested shell block
+      run: |
+        echo '${{ inputs.token }}' >/dev/null || true
+        ls -la
+      shell: bash
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+inputs:
+  token:
+    description: optional
+    required: false

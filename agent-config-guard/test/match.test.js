@@ -4,9 +4,8 @@ import {
   SETUP_JS_SIZE_THRESHOLD_BYTES,
   analyzeUsesReference,
   diffNewUsesValues,
-  extractUsesFromPatch,
-  extractUsesFromYamlContent,
   flagPathsFromFile,
+  scanUsesInWorkflowContent,
   flagUsesFromWorkflowFile,
   isOversizedSetupJs,
   matchesGuardedPath,
@@ -95,19 +94,24 @@ describe('uses: parsing', () => {
     assert.equal(parseUsesValue(`"someorg/action@v1"`), 'someorg/action@v1');
   });
 
-  it('extracts added-line uses from patches with line numbers', () => {
-    const patch = `@@ -1,3 +1,5 @@
- job:
-   steps:
-+      - uses: someorg/someaction@v1
-+      - uses: actions/checkout@v4
+  it('diffs new uses values between base and head content', () => {
+    const base = `jobs:
+  a:
+    steps:
+      - uses: actions/checkout@v4
 `;
-    const hits = extractUsesFromPatch(patch);
+    const head = `jobs:
+  a:
+    steps:
+      - uses: someorg/someaction@v1
+      - uses: actions/checkout@v4
+`;
+    const added = diffNewUsesValues(base, head);
     assert.deepEqual(
-      hits.map((h) => h.value),
-      ['someorg/someaction@v1', 'actions/checkout@v4'],
+      added.map((a) => a.value),
+      ['someorg/someaction@v1'],
     );
-    assert.equal(hits[0].line, 3);
+    assert.equal(added[0].line, 4);
   });
 
   it('ignores local ./ references', () => {
@@ -209,8 +213,8 @@ jobs:
   });
 
   it('parses composite action action.yaml', () => {
-    const content = extractUsesFromYamlContent('runs:\n  using: composite\n');
-    assert.equal(content.length, 0);
+    const content = scanUsesInWorkflowContent('runs:\n  using: composite\n');
+    assert.equal(content.hits.filter((h) => !h.parseIssue).length, 0);
     const f = flagUsesFromWorkflowFile(
       {
         filename: '.github/actions/foo/action.yaml',

@@ -235,610 +235,44 @@ export function parseUsesValue(raw) {
   return v;
 }
 
-const BLOCK_SCALAR_HEADER_RE = /^(\||>)(?:[-+0-9]+)?$/;
+import {
+  scanUsesStrict,
+  FAIL_CLOSED as YAML_HARD_FAIL_PARSE_ISSUE,
+  normalizeWorkflowYamlNewlines,
+} from './scan-uses-strict.js';
+
+export { scanUsesStrict, YAML_HARD_FAIL_PARSE_ISSUE, normalizeWorkflowYamlNewlines };
+
+/** @typedef {{ line: number, value: string, parseIssue?: string }} UsesHit */
 
 /**
- * Any mapping `key: |` / `key: >` block scalar header (not bare `run:`).
- * @param {string} trimmedLine
- */
-function isBlockScalarStart(trimmedLine) {
-  if (/^\s*run\s*:\s*$/i.test(trimmedLine)) return false;
-  const m = trimmedLine.match(/^(.+?)\s*:\s*(.*)$/);
-  if (!m) return false;
-  const valueWithoutComment = m[2].replace(/\s*#.*$/, '').trim();
-  return BLOCK_SCALAR_HEADER_RE.test(valueWithoutComment);
-}
-
-export const YAML_HARD_FAIL_PARSE_ISSUE =
-  'YAML construct is not safely parseable (fail closed)';
-
-/**
- * @param {string} line
- */
-function stripGitHubExpressions(line) {
-  return line.replace(/\$\{\{[\s\S]*?\}\}/g, '');
-}
-
-/**
- * @param {string} line
- */
-function stripYamlLineComment(line) {
-  let out = '';
-  let i = 0;
-  while (i < line.length) {
-    const ch = line[i];
-    if (ch === '"' || ch === "'") {
-      const q = ch;
-      out += ch;
-      i += 1;
-      while (i < line.length) {
-        if (line[i] === '\\' && q === '"') {
-          out += line.slice(i, i + 2);
-          i += 2;
-          continue;
-        }
-        out += line[i];
-        if (line[i] === q) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '#') break;
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-/**
- * @param {string} line
- */
-function stripQuotedScalars(line) {
-  let out = '';
-  let i = 0;
-  while (i < line.length) {
-    const ch = line[i];
-    if (ch === '"' || ch === "'") {
-      const q = ch;
-      i += 1;
-      while (i < line.length) {
-        if (ch === '"' && line[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (line[i] === q) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-/**
- * @param {string} trimmedLine
- * @returns {string | null}
- */
-function quotedYamlMappingKeysContainBackslash(trimmedLine) {
-  const patterns = [
-    /(?:^|[\s,{\[])(["'])((?:\\.|(?!\1).)*)\1\s*:/g,
-    /^-\s*(["'])((?:\\.|(?!\1).)*)\1\s*:/g,
-  ];
-  for (const re of patterns) {
-    let m;
-    while ((m = re.exec(trimmedLine)) !== null) {
-      if (/\\/.test(m[2])) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * YAML explicit complex key/value (`?` / bare `:`) at line start on the raw trimmed line.
- * @param {string} trimmedLine
- */
-function rawLineExplicitComplexYamlFail(trimmedLine) {
-  let rest = trimmedLine;
-  if (rest.startsWith('- ')) {
-    rest = rest.slice(2);
-  } else if (rest.startsWith('-')) {
-    rest = rest.slice(1).trimStart();
-  }
-  rest = rest.trimStart();
-  if (rest.startsWith('?')) {
-    const after = rest.slice(1);
-    if (after === '' || /^\s/.test(after)) return true;
-  }
-  if (rest.startsWith(':')) {
-    const after = rest.slice(1);
-    if (after === '' || /^\s/.test(after)) return true;
-  }
-  return false;
-}
-
-/**
- * @param {string} trimmedLine
- * @param {number} openCurl
- * @param {number} openSquare
- * @returns {{ issue: string | null, openCurl: number, openSquare: number }}
- */
-export function workflowLineYamlHardFail(trimmedLine, openCurl, openSquare) {
-  if (!trimmedLine || trimmedLine.startsWith('#')) {
-    return { issue: null, openCurl, openSquare };
-  }
-
-  if (openCurl > 0 || openSquare > 0) {
-    return {
-      issue: YAML_HARD_FAIL_PARSE_ISSUE,
-      openCurl,
-      openSquare,
-    };
-  }
-
-  if (quotedYamlMappingKeysContainBackslash(trimmedLine)) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
-  }
-  if (/\b<<:\s/.test(trimmedLine)) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
-  }
-  if (rawLineExplicitComplexYamlFail(trimmedLine)) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
-  }
-
-  const strippedLine = stripQuotedScalars(
-    stripGitHubExpressions(stripYamlLineComment(trimmedLine)),
-  );
-  if (/(?:^|[\s,{\[])\*\w+\s*:/.test(strippedLine)) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
-  }
-  if (/:\s*\*\w+/.test(strippedLine)) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl, openSquare };
-  }
-
-  const forBrackets = strippedLine;
-  let curl = openCurl;
-  let square = openSquare;
-  for (const ch of forBrackets) {
-    if (ch === '{') curl += 1;
-    if (ch === '}') curl -= 1;
-    if (ch === '[') square += 1;
-    if (ch === ']') square -= 1;
-  }
-  if (curl < 0 || square < 0) {
-    return { issue: YAML_HARD_FAIL_PARSE_ISSUE, openCurl: 0, openSquare: 0 };
-  }
-  if (curl > 0 || square > 0) {
-    return {
-      issue: YAML_HARD_FAIL_PARSE_ISSUE,
-      openCurl: curl,
-      openSquare: square,
-    };
-  }
-  return { issue: null, openCurl: curl, openSquare: square };
-}
-
-/** @deprecated use {@link workflowLineYamlHardFail} */
-export function workflowLineStructuralParseIssue(trimmedLine) {
-  return workflowLineYamlHardFail(trimmedLine, 0, 0).issue;
-}
-
-/** @deprecated use {@link workflowLineYamlHardFail} */
-export function workflowLineFlowDebtIssue(trimmedLine, openCurl, openSquare) {
-  return workflowLineYamlHardFail(trimmedLine, openCurl, openSquare);
-}
-
-/**
- * @param {string} trimmedLine
- * @returns {boolean}
- */
-/**
- * @param {string} inner
- */
-function decodeYamlKeyUnicodeEscapes(inner) {
-  return inner.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
-    String.fromCharCode(parseInt(hex, 16)),
-  );
-}
-
-/**
- * @param {string} rawKey
- */
-function isObfuscatedUsesQuotedKey(rawKey) {
-  const trimmed = rawKey.trim();
-  if (!/^".*"$/.test(trimmed) && !/^'.*'$/.test(trimmed)) return false;
-  if (!/\\/.test(trimmed)) return false;
-  const inner = trimmed.slice(1, -1);
-  return decodeYamlKeyUnicodeEscapes(inner) === 'uses';
-}
-
-/**
- * @param {string} rawKey
- * @returns {{ key: string } | { nonPlain: true }}
- */
-function unquotePlainYamlKey(rawKey) {
-  const trimmed = rawKey.trim();
-  if (/^".*"$/.test(trimmed) || /^'.*'$/.test(trimmed)) {
-    if (/\\/.test(trimmed)) return { nonPlain: true };
-    return { key: trimmed.slice(1, -1) };
-  }
-  return { key: trimmed };
-}
-
-/**
- * @param {string} trimmedLine
- * @returns {{ key: string } | { nonPlain: true } | null}
- */
-function usesKeyFromLine(trimmedLine) {
-  const withoutBullet = trimmedLine.replace(/^-\s*/, '');
-  const m = withoutBullet.match(/^(.+?)\s*:\s*/);
-  if (!m) return null;
-  return unquotePlainYamlKey(m[1]);
-}
-
-/**
- * @param {string} trimmedLine
- * @returns {boolean}
- */
-function usesLineHasNonPlainKey(trimmedLine) {
-  const parsed = usesKeyFromLine(trimmedLine);
-  if (!parsed || !('nonPlain' in parsed)) return false;
-  const rawKey = trimmedLine.match(/^(?:-\s*)?(.+?)\s*:\s*/)?.[1] ?? '';
-  return isObfuscatedUsesQuotedKey(rawKey);
-}
-
-/**
- * @param {string} line
- * @returns {{ values: string[] } | { parseIssue: string } | null}
- */
-function parseFlowMappingUses(line) {
-  if (!line.includes('{') || !line.includes('}')) return null;
-
-  const quotedKeyRe = /["']([^"']*)["']\s*:/g;
-  let qm;
-  while ((qm = quotedKeyRe.exec(line)) !== null) {
-    const full = qm[0];
-    if (!/\\/.test(full)) continue;
-  const rawKey = full.slice(0, full.indexOf(':')).trim();
-    if (isObfuscatedUsesQuotedKey(rawKey)) {
-      return { parseIssue: 'uses key is not a plain uses reference (fail closed)' };
-    }
-  }
-
-  const re = /(?:^|[{,]\s*)(?:uses|["']uses["'])\s*:\s*([^,}\n]+)/gi;
-  /** @type {string[]} */
-  const values = [];
-  let m;
-  while ((m = re.exec(line)) !== null) {
-    const v = parseUsesValue(m[1]);
-    if (v) values.push(v);
-  }
-  if (values.length > 0) return { values };
-  if (/(?:^|[{,]\s*)(?:uses|["']uses["'])\s*:/i.test(line)) {
-    return { parseIssue: 'flow mapping with uses could not be parsed confidently' };
-  }
-  return null;
-}
-
-function parseUsesKeyOnLine(trimmedLine) {
-  if (usesLineHasNonPlainKey(trimmedLine)) {
-    return { unparseable: true };
-  }
-  const keyInfo = usesKeyFromLine(trimmedLine);
-  if (!keyInfo || 'nonPlain' in keyInfo) return null;
-  if (keyInfo.key !== 'uses') return null;
-
-  const patterns = [
-    /^-\s*(?:["']uses["']|uses)\s*:\s*(.*)$/i,
-    /^(?:["']uses["']|uses)\s*:\s*(.*)$/i,
-  ];
-  for (const re of patterns) {
-    const m = trimmedLine.match(re);
-    if (!m) continue;
-    const rest = m[1].trim();
-    if (rest === '' || rest === '|' || rest === '>' || rest === '-') {
-      return { value: null, blockScalar: true };
-    }
-    return { value: parseUsesValue(rest), blockScalar: false };
-  }
-  return null;
-}
-
-/**
- * @param {string} line raw line (no diff prefix)
- * @returns {number}
- */
-function lineIndent(line) {
-  const m = line.match(/^(\s*)/);
-  return m ? m[1].length : 0;
-}
-
-/** @param {string} rawLine */
-function blockScalarBoundaryIndent(rawLine) {
-  return lineIndent(rawLine);
-}
-
-/**
- * @typedef {{ line: number, value: string, parseIssue?: string }} UsesHit
- */
-
-/**
- * Scan workflow YAML text for `uses` references and parse issues.
  * @param {string} content
  * @returns {{ hits: UsesHit[], confident: boolean }}
  */
-/**
- * @param {string} content
- */
-export function normalizeWorkflowYamlNewlines(content) {
-  return content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-}
-
 export function scanUsesInWorkflowContent(content) {
-  /** @type {UsesHit[]} */
-  const hits = [];
-  if (content == null) return { hits, confident: false };
-
-  const lines = normalizeWorkflowYamlNewlines(content).split('\n');
-  /** @type {{ line: number, indent: number } | null} */
-  let pending = null;
-  /** @type {{ keyLineIndent: number } | null} */
-  let blockScalar = null;
-  let flowCurl = 0;
-  let flowSquare = 0;
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    if (blockScalar) {
-      if (!trimmed) continue;
-      if (lineIndent(raw) <= blockScalar.keyLineIndent) blockScalar = null;
-      else continue;
-    }
-
-    if (isBlockScalarStart(trimmed)) {
-      blockScalar = { keyLineIndent: blockScalarBoundaryIndent(raw) };
-      continue;
-    }
-
-    const lineNo = i + 1;
-    const hardFail = workflowLineYamlHardFail(trimmed, flowCurl, flowSquare);
-    flowCurl = hardFail.openCurl;
-    flowSquare = hardFail.openSquare;
-    if (hardFail.issue) {
-      hits.push({ line: lineNo, value: '', parseIssue: hardFail.issue });
-      pending = null;
-      continue;
-    }
-
-    const keyHit =
-      parseUsesKeyOnLine(trimmed.startsWith('-') ? trimmed : `- ${trimmed}`) ??
-      parseUsesKeyOnLine(trimmed);
-
-    if (keyHit) {
-      if (keyHit.unparseable) {
-        hits.push({
-          line: lineNo,
-          value: '',
-          parseIssue: 'uses key is not a plain uses reference (fail closed)',
-        });
-        pending = null;
-        continue;
-      }
-      if (keyHit.blockScalar || keyHit.value === null) {
-        pending = { line: lineNo, indent: lineIndent(raw) };
-      } else if (!keyHit.value) {
-        hits.push({ line: lineNo, value: '', parseIssue: 'empty uses value' });
-        pending = null;
-      } else {
-        hits.push({ line: lineNo, value: keyHit.value });
-        pending = null;
-      }
-      continue;
-    }
-
-    const flow = parseFlowMappingUses(trimmed);
-    if (flow) {
-      if ('parseIssue' in flow) {
-        hits.push({ line: lineNo, value: '', parseIssue: flow.parseIssue });
-      } else {
-        for (const v of flow.values) hits.push({ line: lineNo, value: v });
-      }
-      pending = null;
-      continue;
-    }
-
-    if (pending) {
-      const indent = lineIndent(raw);
-      if (indent <= pending.indent && !trimmed.startsWith('-')) {
-        hits.push({
-          line: pending.line,
-          value: '',
-          parseIssue: 'uses key without parseable value',
-        });
-        pending = null;
-      } else {
-        const val = parseUsesValue(trimmed.replace(/^-\s*/, ''));
-        if (!val) {
-          hits.push({
-            line: pending.line,
-            value: '',
-            parseIssue: 'uses key without parseable value',
-          });
-        } else {
-          hits.push({ line: pending.line, value: val });
-        }
-        pending = null;
-      }
-    }
-  }
-  if (pending) {
-    hits.push({
-      line: pending.line,
-      value: '',
-      parseIssue: 'uses key without parseable value',
-    });
-  }
-
-  return { hits, confident: true };
+  return scanUsesStrict(content);
 }
 
 /**
- * @param {string} patch
- * @returns {{ hits: UsesHit[], confident: boolean }}
- */
-export function scanUsesInWorkflowPatch(patch) {
-  /** @type {UsesHit[]} */
-  const hits = [];
-  if (!patch) return { hits, confident: false };
-
-  let newLine = 0;
-  /** @type {{ line: number, indent: number } | null} */
-  let pending = null;
-  /** @type {{ keyLineIndent: number } | null} */
-  let blockScalar = null;
-  let flowCurl = 0;
-  let flowSquare = 0;
-
-  for (const line of normalizeWorkflowYamlNewlines(patch).split('\n')) {
-    if (line.startsWith('@@')) {
-      const m = line.match(/\+(\d+)(?:,(\d+))?/);
-      if (m) newLine = Number(m[1]) - 1;
-      continue;
-    }
-    if (line.startsWith('+++')) continue;
-    if (line.startsWith('+')) {
-      newLine += 1;
-      const body = line.slice(1);
-      const trimmedBody = body.trimEnd();
-      const trimmed = trimmedBody.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-
-      if (blockScalar) {
-        if (!trimmed) continue;
-        if (lineIndent(body) <= blockScalar.keyLineIndent) blockScalar = null;
-        else continue;
-      }
-
-      if (isBlockScalarStart(trimmed)) {
-        blockScalar = { keyLineIndent: blockScalarBoundaryIndent(body) };
-        continue;
-      }
-
-      const hardFail = workflowLineYamlHardFail(trimmed, flowCurl, flowSquare);
-      flowCurl = hardFail.openCurl;
-      flowSquare = hardFail.openSquare;
-      if (hardFail.issue) {
-        hits.push({ line: newLine, value: '', parseIssue: hardFail.issue });
-        pending = null;
-        continue;
-      }
-
-      const keyHit =
-        parseUsesKeyOnLine(trimmed) ??
-        parseUsesKeyOnLine(`- ${trimmed}`);
-
-      if (keyHit) {
-        if (keyHit.unparseable) {
-          hits.push({
-            line: newLine,
-            value: '',
-            parseIssue: 'uses key is not a plain uses reference (fail closed)',
-          });
-          pending = null;
-          continue;
-        }
-        if (keyHit.blockScalar || keyHit.value === null) {
-          pending = { line: newLine, indent: lineIndent(body) };
-        } else if (!keyHit.value) {
-          hits.push({ line: newLine, value: '', parseIssue: 'empty uses value' });
-          pending = null;
-        } else {
-          hits.push({ line: newLine, value: keyHit.value });
-          pending = null;
-        }
-        continue;
-      }
-
-      const flow = parseFlowMappingUses(trimmed);
-      if (flow) {
-        if ('parseIssue' in flow) {
-          hits.push({ line: newLine, value: '', parseIssue: flow.parseIssue });
-        } else {
-          for (const v of flow.values) hits.push({ line: newLine, value: v });
-        }
-        pending = null;
-        continue;
-      }
-
-      if (pending) {
-        const val = parseUsesValue(trimmedBody.trim().replace(/^-\s*/, ''));
-        if (!val) {
-          hits.push({
-            line: pending.line,
-            value: '',
-            parseIssue: 'uses key without parseable value',
-          });
-        } else {
-          hits.push({ line: pending.line, value: val });
-        }
-        pending = null;
-      }
-    } else if (line.startsWith(' ')) {
-      newLine += 1;
-    }
-  }
-  if (pending) {
-    hits.push({
-      line: pending.line,
-      value: '',
-      parseIssue: 'uses key without parseable value',
-    });
-  }
-
-  return { hits, confident: true };
-}
-
-/** @deprecated use scanUsesInWorkflowContent */
-export function extractUsesFromYamlContent(content) {
-  return scanUsesInWorkflowContent(content).hits.filter((h) => !h.parseIssue);
-}
-
-/** @deprecated use scanUsesInWorkflowPatch */
-export function extractUsesFromPatch(patch) {
-  return scanUsesInWorkflowPatch(patch).hits.filter((h) => !h.parseIssue);
-}
-
-/**
- * Added-line `uses` entries in head but not in base (by value).
  * @param {string} baseContent
  * @param {string} headContent
  */
 export function diffNewUsesValues(baseContent, headContent) {
-  const baseScan = scanUsesInWorkflowContent(baseContent);
-  const headScan = scanUsesInWorkflowContent(headContent);
+  const baseScan = scanUsesStrict(baseContent ?? '');
+  const headScan = scanUsesStrict(headContent ?? '');
   const baseValues = new Set(
-    baseScan.hits.filter((h) => h.value && !h.parseIssue).map((h) => h.value),
+    baseScan.confident
+      ? baseScan.hits.filter((h) => h.value && !h.parseIssue).map((h) => h.value)
+      : [],
   );
-  return headScan.hits.filter(
-    (h) => (h.parseIssue || (h.value && !baseValues.has(h.value))),
-  );
+  /** @type {UsesHit[]} */
+  const out = [];
+  for (const h of headScan.hits) {
+    if (h.parseIssue) out.push(h);
+    else if (h.value && !baseValues.has(h.value)) out.push(h);
+  }
+  return out;
 }
-
-/**
- * @param {string} value
- * @param {{ allowlistedOwners: Set<string>, requireShaForAllowlisted: boolean }} opts
- * @returns {string | null} reason if flagged
- */
 export function analyzeUsesReference(value, opts) {
   if (value == null || value === '') return 'empty uses reference';
   if (value.startsWith('./') || value.startsWith('../')) return null;
@@ -920,7 +354,7 @@ export async function flagLocalActionUsesInWorkflow(
   const wfPath = normalizeRepoPath(file.filename);
   if (!WORKFLOW_PATH_RE.test(wfPath) || !headContent) return findings;
 
-  const scan = scanUsesInWorkflowContent(headContent);
+  const scan = scanUsesStrict(headContent);
   for (const hit of scan.hits) {
     if (hit.parseIssue || !hit.value?.startsWith('./')) continue;
     if (isLocalReusableWorkflowRef(hit.value)) continue;
@@ -981,14 +415,13 @@ export function flagUsesFromWorkflowFile(file, opts) {
     return findings;
   }
 
-  const headScan = scanUsesInWorkflowContent(opts.headContent);
-  if (!headScan.confident) {
-    findings.push({
-      file: file.filename,
-      line: 0,
-      value: '',
-      reason: 'could not confidently parse workflow file for uses: references',
-    });
+  const headScan = scanUsesStrict(opts.headContent);
+  const parseHits = headScan.hits.filter((h) => h.parseIssue);
+  if (!headScan.confident || parseHits.length > 0) {
+    for (const hit of parseHits.length > 0 ? parseHits : [{ line: 0, value: '', parseIssue: YAML_HARD_FAIL_PARSE_ISSUE }]) {
+      const f = findingFromUsesHit(hit, refOpts, file.filename);
+      if (f) findings.push(f);
+    }
     return findings;
   }
 

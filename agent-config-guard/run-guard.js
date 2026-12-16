@@ -71,14 +71,24 @@ export function escapeMarkdownInline(text) {
  * Wrap a path or identifier in a padded double-backtick code span (safe with inner backticks).
  * @param {string} text
  */
-export function markdownCodeSpan(text) {
-  const inner = escapeMarkdownInline(String(text).replace(/\r?\n/g, ' '));
+/**
+ * Code span for paths/identifiers: HTML-safe, no markdown-char backslash escaping.
+ * @param {string} text
+ */
+export function markdownPathCodeSpan(text) {
+  let inner = String(text).replace(/\r?\n/g, ' ');
+  inner = inner.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  inner = inner.replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;');
   let maxRun = 0;
   for (const m of inner.matchAll(/`+/g)) {
     maxRun = Math.max(maxRun, m[0].length);
   }
-  const fence = '`'.repeat(Math.max(2, maxRun + 1));
-  return `${fence} ${inner} ${fence}`;
+  const fence = '`'.repeat(Math.max(1, maxRun + 1));
+  return `${fence}${inner}${fence}`;
+}
+
+export function markdownCodeSpan(text) {
+  return markdownPathCodeSpan(text);
 }
 
 /**
@@ -293,7 +303,7 @@ No agent-config or high-risk workflow changes detected in this PR.`;
     .map((f) => {
       const path = f.filename ?? '?';
       const line = f.line ? `:${f.line}` : '';
-      return `- ${markdownCodeSpan(`${path}${line}`)} — ${escapeMarkdownInline(f.message)}`;
+      return `- ${markdownPathCodeSpan(`${path}${line}`)} — ${escapeMarkdownInline(f.message)}`;
     })
     .join('\n');
 

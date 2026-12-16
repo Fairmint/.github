@@ -4,7 +4,6 @@ import {
   analyzeUsesReference,
   flagUsesFromWorkflowFile,
   matchesGuardedPath,
-  scanUsesInWorkflowPatch,
   shouldMeasureSetupJsSize,
 } from '../match.js';
 import {
