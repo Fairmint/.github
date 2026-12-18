@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  agent-config-guard-vendor-yaml:
+    name: agent-config-guard vendor yaml bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify yaml tarball, rebuild bundle, check sha256
+        working-directory: agent-config-guard
+        run: |
+          set -euo pipefail
+          EXPECTED_SHA256=fc29ee762205c38b8f5c79ea76dd58eb170ea9c6230fdb54f9b7eb141147e300
+          EXPECTED_INTEGRITY=3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==
+          rm -rf vendor-build && mkdir vendor-build && cd vendor-build
+          npm pack yaml@2.9.1
+          ACTUAL_INTEGRITY="$(openssl dgst -sha512 -binary yaml-2.9.1.tgz | openssl base64 -A)"
+          test "$ACTUAL_INTEGRITY" = "$EXPECTED_INTEGRITY"
+          npm init -y >/dev/null 2>&1
+          npm install yaml@2.9.1 esbuild@0.25.9
+          cp ../vendor/yaml-bundle-entry.mjs .
+          npx esbuild@0.25.9 yaml-bundle-entry.mjs --bundle --minify --platform=neutral --format=esm --outfile=../vendor/yaml-rebuild.mjs
+          ACTUAL_SHA256="$(sha256sum ../vendor/yaml-rebuild.mjs | awk '{print $1}')"
+          test "$ACTUAL_SHA256" = "$EXPECTED_SHA256"
+          cmp -s ../vendor/yaml-rebuild.mjs ../vendor/yaml-2.9.1.mjs
+
+  agent-config-guard-unit-tests:
+    name: agent-config-guard unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run node:test
+        run: node --test agent-config-guard/test/**/*.test.js
+        working-directory: ${{ github.workspace }}
